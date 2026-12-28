@@ -12,6 +12,7 @@ import net.minecraft.util.Identifier;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.RotationAxis;
 import org.joml.Vector3f;
+import top.csituka.sparkle_craft.client.PendantAnimation;
 import top.csituka.sparkle_craft.portal.PendantPortalEntity;
 import top.csituka.sparkle_craft.sparkle_craft;
 
@@ -33,13 +34,20 @@ public final class PendantPortalRenderer extends EntityRenderer<PendantPortalEnt
     @Override
     public void render(PendantPortalEntity portal, float yaw, float tickDelta, MatrixStack matrices,
                        VertexConsumerProvider consumers, int light) {
-        float flight = (portal.flightAge() + tickDelta) / PendantPortalEntity.FLIGHT_TICKS;
-        float travel = smooth(flight);
-        float turn = smooth((flight - 0.5f) * 2);
-        float openTime = (portal.openingAge() + tickDelta) / PendantPortalEntity.EXPAND_TICKS;
-        float expansion = flight < 1 ? 0 : smooth((float) Math.cbrt(openTime));
-        float scale = MathHelper.lerp(expansion, 0.075f, 1);
+        long closing = portal.closingAge();
+        float age = portal.openingAge() + (closing < 0 ? tickDelta : -closing);
         Vector3f origin = portal.origin();
+        if ((age < 0 && origin.lengthSquared() == 0) || closing >= PendantPortalEntity.CLOSE_TICKS) {
+            return;
+        }
+        float flight = 1 + age / PendantPortalEntity.FLIGHT_TICKS;
+        float travel = PendantAnimation.smooth(flight);
+        float turn = PendantAnimation.smooth((flight - 0.5f) * 2);
+        float expansion = PendantAnimation.easeOut(age / PendantPortalEntity.EXPAND_TICKS);
+        float scale = MathHelper.lerp(expansion, 0.075f, 1);
+        if (closing >= 0) {
+            scale *= 1 - PendantAnimation.easeIn((closing + tickDelta) / PendantPortalEntity.CLOSE_TICKS);
+        }
         matrices.push();
         matrices.translate(origin.x * (1 - travel), MathHelper.lerp(travel, origin.y, THIRD * 2),
                 origin.z * (1 - travel));
@@ -68,11 +76,6 @@ public final class PendantPortalRenderer extends EntityRenderer<PendantPortalEnt
             triangle(surface, matrices.peek(), 0, 1, 1, expansion);
         }
         matrices.pop();
-    }
-
-    private static float smooth(float value) {
-        float t = MathHelper.clamp(value, 0, 1);
-        return t * t * (3 - 2 * t);
     }
 
     private static void triangle(VertexConsumer buffer, MatrixStack.Entry pose, float z, float u, float v, float alpha) {

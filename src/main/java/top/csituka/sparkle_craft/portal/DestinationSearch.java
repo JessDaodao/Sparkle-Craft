@@ -3,6 +3,7 @@ package top.csituka.sparkle_craft.portal;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.registry.RegistryKeys;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockBox;
@@ -10,6 +11,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.Heightmap;
 import net.minecraft.world.StructurePresence;
 import net.minecraft.world.biome.source.BiomeCoords;
@@ -27,9 +29,23 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 final class DestinationSearch {
+    record Landing(BlockPos feet, Direction towardPortal) {
+        boolean hasPassage(ServerWorld world) {
+            return safe(world, feet.offset(towardPortal)) && safe(world, feet.offset(towardPortal, 2))
+                    && safe(world, feet.offset(towardPortal, 3));
+        }
+
+        BlockPos portalTip(ServerWorld world) {
+            BlockPos tip = feet.offset(towardPortal, 2);
+            return world.getBlockState(tip.down()).isOf(Blocks.WATER) ? tip.down() : tip;
+        }
+    }
+
     private static final ChunkTicketType<Integer> TICKET =
             ChunkTicketType.create("sparkle_craft_pendant", Integer::compare, 1200);
     private final ServerWorld world;
+    private final Vec3d originTip;
+    private final Direction preferredDirection;
     private final Destination destination;
     private final int ticketId;
     private final Iterator<ChunkPos> candidates;
@@ -39,13 +55,17 @@ final class DestinationSearch {
     private final int ceiling;
     private ChunkPos loading;
     private Iterator<BlockPos> columns;
+    private Landing fallback;
     private BlockBox bounds;
     private int attempts;
 
-    DestinationSearch(ServerWorld world, BlockPos origin, Destination destination, int ticketId) {
-        this.world = world;
+    DestinationSearch(ServerPlayerEntity player, Destination destination) {
+        world = player.getServerWorld();
+        BlockPos origin = player.getBlockPos();
+        originTip = PendantPortalEntity.tipFor(player);
+        preferredDirection = Direction.fromRotation(player.getYaw()).getOpposite();
         this.destination = destination;
-        this.ticketId = ticketId;
+        ticketId = player.getId();
         ceiling = world.getDimension().hasCeiling()
                 ? world.getBottomY() + world.getLogicalHeight() - 2 : world.getTopY() - 2;
         sampleHeights = MathHelper.stream(MathHelper.clamp(origin.getY(), world.getBottomY(), ceiling),
@@ -92,7 +112,7 @@ final class DestinationSearch {
         return loading == null && (attempts >= 8 || !candidates.hasNext());
     }
 
-    BlockPos tick() {
+    Landing tick() {
         if (loading != null) {
             if (world.getChunkManager().getWorldChunk(loading.x, loading.z) == null) {
                 return null;
@@ -132,6 +152,7 @@ final class DestinationSearch {
 
             attempts++;
             loading = candidate;
+            fallback = null;
             BlockPos center = bounds == null ? loading.getCenterAtY(0) : bounds.getCenter();
             columns = BlockPos.iterateOutwards(center, 15, 0, 15).iterator();
             world.getChunkManager().addTicket(TICKET, loading, 1, ticketId);
@@ -151,7 +172,7 @@ final class DestinationSearch {
         return false;
     }
 
-    private BlockPos findLanding() {
+    private Landing findLanding() {
         int bottom = world.getBottomY() + 1;
         int top = ceiling;
         if (bounds != null) {
@@ -172,41 +193,88 @@ final class DestinationSearch {
             }
             int surface = world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES, x, z);
             if (bounds != null && surface > top && surface <= ceiling && surface - top <= 40
-                    && world.getBlockState(feet.set(x, surface - 1, z)).isOf(Blocks.WATER)
-                    && safe(feet.setY(surface))) {
-                return feet.toImmutable();
+                    && world.getBlockState(feet.set(x, surface - 1, z)).isOf(Blocks.WATER)) {
+                Landing landing = checkLanding(feet.setY(surface));
+                if (landing != null) {
+                    return landing;
+                }
             }
             for (int y = Math.min(surface, top); y >= bottom; y--) {
-                feet.set(x, y, z);
-                if (safe(feet)) {
-                    return feet.toImmutable();
+                Landing landing = checkLanding(feet.set(x, y, z));
+                if (landing != null) {
+                    return landing;
                 }
             }
         }
-        release();
+        if (fallback == null) {
+            release();
+        }
+        return fallback;
+    }
+
+    private boolean validExit(BlockPos feet, Vec3d tip) {
+        return safe(world, feet) && (structure != null || world.getBiome(feet).matchesId(destination.id()))
+                && tip.squaredDistanceTo(Vec3d.ofBottomCenter(feet)) >= 12 * 12;
+    }
+
+    boolean stillValid(Landing landing, Vec3d tip) {
+        return validExit(landing.feet(), tip) && landing.hasPassage(world);
+    }
+
+    private Landing checkLanding(BlockPos feet) {
+        if (!validExit(feet, originTip)) {
+            return null;
+        }
+        Direction direction = preferredDirection;
+        for (int i = 0; i < 4; i++, direction = direction.rotateYClockwise()) {
+            BlockPos farSide = feet.offset(direction, 3);
+            Landing landing = new Landing(feet.toImmutable(), direction);
+            if (!loading.equals(new ChunkPos(farSide)) || !landing.hasPassage(world)) {
+                continue;
+            }
+            if (fitsTriangle(landing)) {
+                return landing;
+            }
+            if (fallback == null) {
+                fallback = landing;
+            }
+        }
         return null;
     }
 
-    private boolean clear(BlockPos pos) {
+    private boolean fitsTriangle(Landing landing) {
+        BlockPos tip = landing.portalTip(world);
+        Direction side = landing.towardPortal().rotateYClockwise();
+        for (int y = 1; y < PendantPortalEntity.HEIGHT; y++) {
+            int radius = Math.round(Math.min(y + 1, PendantPortalEntity.HEIGHT)
+                    * PendantPortalEntity.WIDTH / (2 * PendantPortalEntity.HEIGHT));
+            for (int x = -radius; x <= radius; x++) {
+                BlockPos pos = tip.up(y).offset(side, x);
+                if (!loading.equals(new ChunkPos(pos)) || !clear(world, pos)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean clear(ServerWorld world, BlockPos pos) {
         BlockState state = world.getBlockState(pos);
         return state.isAir() || state.isOf(Blocks.GRASS) || state.isOf(Blocks.TALL_GRASS)
                 || state.isOf(Blocks.SNOW) && state.getCollisionShape(world, pos).isEmpty();
     }
 
-    boolean safe(BlockPos feet) {
-        if (!clear(feet) || !clear(feet.up()) || !world.getWorldBorder().contains(feet)) {
+    static boolean safe(ServerWorld world, BlockPos feet) {
+        if (!world.getWorldBorder().contains(feet) || !clear(world, feet) || !clear(world, feet.up())) {
             return false;
         }
         BlockPos floor = feet.down();
         BlockState ground = world.getBlockState(floor);
-        if (!ground.isOf(Blocks.WATER) && !ground.isOf(Blocks.SOUL_SAND)
-                && (!ground.isSideSolidFullSquare(world, floor, Direction.UP)
-                || !ground.getFluidState().isEmpty() || ground.isOf(Blocks.MAGMA_BLOCK)
-                || ground.isOf(Blocks.POWDER_SNOW) || ground.isOf(Blocks.CACTUS)
-                || ground.isOf(Blocks.CAMPFIRE) || ground.isOf(Blocks.SOUL_CAMPFIRE))) {
-            return false;
-        }
-        return structure != null || world.getBiome(feet).matchesId(destination.id());
+        return ground.isOf(Blocks.WATER) || ground.isOf(Blocks.SOUL_SAND)
+                || (ground.isSideSolidFullSquare(world, floor, Direction.UP)
+                && ground.getFluidState().isEmpty() && !ground.isOf(Blocks.MAGMA_BLOCK)
+                && !ground.isOf(Blocks.POWDER_SNOW) && !ground.isOf(Blocks.CACTUS)
+                && !ground.isOf(Blocks.CAMPFIRE) && !ground.isOf(Blocks.SOUL_CAMPFIRE));
     }
 
     void release() {

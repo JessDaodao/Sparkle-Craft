@@ -14,7 +14,6 @@ import software.bernie.geckolib.animatable.client.RenderProvider;
 import software.bernie.geckolib.core.animatable.instance.AnimatableInstanceCache;
 import software.bernie.geckolib.core.animation.AnimatableManager;
 import software.bernie.geckolib.util.GeckoLibUtil;
-import top.csituka.sparkle_craft.portal.PendantPortalEntity;
 import top.csituka.sparkle_craft.portal.PendantTravel;
 
 import java.util.UUID;
@@ -56,8 +55,7 @@ public final class TrianglePendantItem extends Item implements GeoItem {
     public void inventoryTick(ItemStack stack, World world, Entity holder, int slot, boolean selected) {
         if (world instanceof ServerWorld serverWorld) {
             UUID id = portalId(stack);
-            if (id != null && (!(serverWorld.getEntity(id) instanceof PendantPortalEntity portal)
-                    || !portal.belongsTo(holder))) {
+            if (id != null && !PendantTravel.isActive(serverWorld, id)) {
                 restoreCore(stack);
             }
         }

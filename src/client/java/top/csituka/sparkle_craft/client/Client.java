@@ -37,6 +37,15 @@ public class Client implements ClientModInitializer {
                 }
             });
         });
+        ClientPlayNetworking.registerGlobalReceiver(PendantTravel.RESULT, (client, handler, buf, sender) -> {
+            int token = buf.readInt();
+            var result = buf.readEnumConstant(PendantTravel.Result.class);
+            client.execute(() -> {
+                if (client.getNetworkHandler() == handler && client.currentScreen instanceof PendantScreen screen) {
+                    screen.handleResult(token, result);
+                }
+            });
+        });
         HandledScreens.register(ModScreenHandlers.CRYSTAL_MANA_EXTRACTOR, CrystalManaExtractorScreen::new);
         HandledScreens.register(ModScreenHandlers.FLY_BEACON, FlyBeaconScreen::new);
         HandledScreens.register(ModScreenHandlers.MANA_TANK, ManaTankScreen::new);
