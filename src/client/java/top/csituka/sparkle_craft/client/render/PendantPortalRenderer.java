@@ -33,19 +33,18 @@ public final class PendantPortalRenderer extends EntityRenderer<PendantPortalEnt
     @Override
     public void render(PendantPortalEntity portal, float yaw, float tickDelta, MatrixStack matrices,
                        VertexConsumerProvider consumers, int light) {
-        float age = portal.flightAge() + tickDelta;
-        float flight = MathHelper.clamp(age / PendantPortalEntity.FLIGHT_TICKS, 0, 1);
-        float expansion = smooth((portal.openingAge() + tickDelta) / PendantPortalEntity.EXPAND_TICKS);
+        float flight = (portal.flightAge() + tickDelta) / PendantPortalEntity.FLIGHT_TICKS;
         float travel = smooth(flight);
-        float scale = MathHelper.lerp(expansion, 0.075f + flight * 0.075f, 1);
+        float turn = smooth((flight - 0.5f) * 2);
+        float openTime = (portal.openingAge() + tickDelta) / PendantPortalEntity.EXPAND_TICKS;
+        float expansion = flight < 1 ? 0 : smooth((float) Math.cbrt(openTime));
+        float scale = MathHelper.lerp(expansion, 0.075f, 1);
         Vector3f origin = portal.origin();
-        float arc = 2.6f * flight * (1 - flight);
-        float hover = MathHelper.sin(age * 0.23f) * 0.06f * (1 - expansion);
         matrices.push();
-        matrices.translate(origin.x * (1 - travel), MathHelper.lerp(travel, origin.y,
-                MathHelper.lerp(expansion, 1.55f, THIRD * 2)) + arc + hover, origin.z * (1 - travel));
-        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-portal.getYaw() + 180 * smooth((flight - 0.23f) / 0.54f)));
-        matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(12 * MathHelper.sin(flight * MathHelper.PI)));
+        matrices.translate(origin.x * (1 - travel), MathHelper.lerp(travel, origin.y, THIRD * 2),
+                origin.z * (1 - travel));
+        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-portal.getYaw()));
+        matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(180 * (1 - turn)));
         matrices.scale(scale, scale, scale);
 
         MatrixStack.Entry pose = matrices.peek();
