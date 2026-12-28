@@ -17,6 +17,7 @@ public class ModItemGroups {
             .icon(() -> new ItemStack(ModBlocks.MAGIC_CRYSTAL_ORE))
             .entries((displayContext, entries) -> {
                 entries.add(ModItems.MAGIC_CRYSTAL);
+                entries.add(ModItems.TRIANGLE_PENDANT);
                 entries.add(ModBlocks.MAGIC_CRYSTAL_ORE);
                 entries.add(ModBlocks.DEEPSLATE_MAGIC_CRYSTAL_ORE);
                 entries.add(ModBlocks.CRYSTAL_MANA_EXTRACTOR);

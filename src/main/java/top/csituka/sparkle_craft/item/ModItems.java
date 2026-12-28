@@ -10,8 +10,10 @@ import top.csituka.sparkle_craft.sparkle_craft;
 public class ModItems {
 
     public static final Item MAGIC_CRYSTAL = registerItem("magic_crystal", new Item(new FabricItemSettings()));
+    public static final TrianglePendantItem TRIANGLE_PENDANT = registerItem("triangle_pendant",
+            new TrianglePendantItem(new FabricItemSettings().maxCount(1)));
 
-    private static Item registerItem(String name, Item item) {
+    private static <T extends Item> T registerItem(String name, T item) {
         return Registry.register(Registries.ITEM, new Identifier(sparkle_craft.MOD_ID, name), item);
     }
 

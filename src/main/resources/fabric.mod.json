@@ -41,6 +41,7 @@
   "depends": {
     "fabricloader": ">=${loader_version}",
     "fabric-api": "*",
+    "geckolib": "^${geckolib_version}",
     "minecraft": "${minecraft_version}"
   },
   "suggests": {

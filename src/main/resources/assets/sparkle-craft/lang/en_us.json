@@ -8,6 +8,7 @@
   "gui.sparkle-craft.config.barrier_off": "Off",
   "gui.sparkle-craft.config.show_barrier_hover": "Whether to show the purple boundary barrier around flight beacons",
   "item.sparkle-craft.magic_crystal": "Magic Crystal",
+  "item.sparkle-craft.triangle_pendant": "Rainbow Triangle Pendant",
   "block.sparkle-craft.magic_crystal_ore": "Magic Crystal Ore",
   "block.sparkle-craft.deepslate_magic_crystal_ore": "Deepslate Magic Crystal Ore",
   "block.sparkle-craft.crystal_mana_extractor": "Mana Extractor",

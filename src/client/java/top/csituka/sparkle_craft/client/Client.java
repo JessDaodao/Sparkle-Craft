@@ -10,15 +10,18 @@ import top.csituka.sparkle_craft.block.entity.ModBlockEntities;
 import top.csituka.sparkle_craft.client.render.FlyBeaconBarrierRenderer;
 import top.csituka.sparkle_craft.client.render.ManaPipeBlockEntityRenderer;
 import top.csituka.sparkle_craft.client.render.ManaTankBlockEntityRenderer;
+import top.csituka.sparkle_craft.client.render.TrianglePendantRenderer;
 import top.csituka.sparkle_craft.client.screen.CrystalManaExtractorScreen;
 import top.csituka.sparkle_craft.client.screen.FlyBeaconScreen;
 import top.csituka.sparkle_craft.client.screen.ManaTankScreen;
+import top.csituka.sparkle_craft.item.ModItems;
 import top.csituka.sparkle_craft.screen.ModScreenHandlers;
 
 public class Client implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        ModItems.TRIANGLE_PENDANT.setRenderProviderFactory(TrianglePendantRenderer::new);
         HandledScreens.register(ModScreenHandlers.CRYSTAL_MANA_EXTRACTOR, CrystalManaExtractorScreen::new);
         HandledScreens.register(ModScreenHandlers.FLY_BEACON, FlyBeaconScreen::new);
         HandledScreens.register(ModScreenHandlers.MANA_TANK, ManaTankScreen::new);

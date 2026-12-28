@@ -8,6 +8,7 @@
   "gui.sparkle-craft.config.barrier_off": "关",
   "gui.sparkle-craft.config.show_barrier_hover": "是否在飞行信标周围显示紫色边界屏障",
   "item.sparkle-craft.magic_crystal": "魔晶",
+  "item.sparkle-craft.triangle_pendant": "彩虹三角吊坠",
   "block.sparkle-craft.magic_crystal_ore": "魔晶矿",
   "block.sparkle-craft.deepslate_magic_crystal_ore": "深层魔晶矿",
   "block.sparkle-craft.crystal_mana_extractor": "魔化器",
