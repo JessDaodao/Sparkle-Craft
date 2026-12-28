@@ -6,6 +6,7 @@ import top.csituka.sparkle_craft.block.entity.FlyBeaconFlightManager;
 import top.csituka.sparkle_craft.block.entity.ModBlockEntities;
 import top.csituka.sparkle_craft.item.ModItemGroups;
 import top.csituka.sparkle_craft.item.ModItems;
+import top.csituka.sparkle_craft.portal.PendantTravel;
 import top.csituka.sparkle_craft.screen.ModScreenHandlers;
 import top.csituka.sparkle_craft.world.gen.ModWorldGeneration;
 import org.slf4j.Logger;
@@ -20,6 +21,7 @@ public class sparkle_craft implements ModInitializer {
     public void onInitialize() {
         ModBlocks.registerModBlocks();
         ModItems.registerModItems();
+        PendantTravel.register();
         ModBlockEntities.registerModBlockEntities();
         ModScreenHandlers.registerScreenHandlers();
         ModItemGroups.registerItemGroups();

@@ -2,6 +2,8 @@ package top.csituka.sparkle_craft.client;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.minecraft.client.gui.screen.ingame.HandledScreens;
 import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.block.entity.BlockEntityRendererFactories;
@@ -10,11 +12,14 @@ import top.csituka.sparkle_craft.block.entity.ModBlockEntities;
 import top.csituka.sparkle_craft.client.render.FlyBeaconBarrierRenderer;
 import top.csituka.sparkle_craft.client.render.ManaPipeBlockEntityRenderer;
 import top.csituka.sparkle_craft.client.render.ManaTankBlockEntityRenderer;
+import top.csituka.sparkle_craft.client.render.PendantPortalRenderer;
 import top.csituka.sparkle_craft.client.render.TrianglePendantRenderer;
 import top.csituka.sparkle_craft.client.screen.CrystalManaExtractorScreen;
 import top.csituka.sparkle_craft.client.screen.FlyBeaconScreen;
 import top.csituka.sparkle_craft.client.screen.ManaTankScreen;
+import top.csituka.sparkle_craft.client.screen.PendantScreen;
 import top.csituka.sparkle_craft.item.ModItems;
+import top.csituka.sparkle_craft.portal.PendantTravel;
 import top.csituka.sparkle_craft.screen.ModScreenHandlers;
 
 public class Client implements ClientModInitializer {
@@ -22,6 +27,16 @@ public class Client implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         ModItems.TRIANGLE_PENDANT.setRenderProviderFactory(TrianglePendantRenderer::new);
+        EntityRendererRegistry.register(PendantTravel.PORTAL, PendantPortalRenderer::new);
+        ClientPlayNetworking.registerGlobalReceiver(PendantTravel.OPEN, (client, handler, buf, sender) -> {
+            int token = buf.readInt();
+            var choices = buf.readList(packet -> new PendantTravel.Destination(packet.readBoolean(), packet.readIdentifier()));
+            client.execute(() -> {
+                if (client.world != null && client.getNetworkHandler() == handler) {
+                    client.setScreen(new PendantScreen(token, choices));
+                }
+            });
+        });
         HandledScreens.register(ModScreenHandlers.CRYSTAL_MANA_EXTRACTOR, CrystalManaExtractorScreen::new);
         HandledScreens.register(ModScreenHandlers.FLY_BEACON, FlyBeaconScreen::new);
         HandledScreens.register(ModScreenHandlers.MANA_TANK, ManaTankScreen::new);
