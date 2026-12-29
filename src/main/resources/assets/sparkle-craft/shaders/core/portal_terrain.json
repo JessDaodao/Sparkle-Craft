@@ -1,0 +1,18 @@
+{
+  "vertex": "sparkle-craft:portal_terrain",
+  "fragment": "sparkle-craft:portal_terrain",
+  "attributes": ["Position", "Color", "UV0", "UV2", "Normal"],
+  "samplers": [
+    { "name": "Atlas" },
+    { "name": "Lightmap" }
+  ],
+  "uniforms": [
+    { "name": "ModelViewMat", "type": "matrix4x4", "count": 16, "values": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] },
+    { "name": "ProjMat", "type": "matrix4x4", "count": 16, "values": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] },
+    { "name": "ChunkOffset", "type": "float", "count": 3, "values": [0, 0, 0] },
+    { "name": "Through", "type": "float", "count": 3, "values": [0, 0, 0] },
+    { "name": "Layer", "type": "int", "count": 1, "values": [0] },
+    { "name": "Horizon", "type": "float", "count": 3, "values": [0, 0, 0] },
+    { "name": "Range", "type": "float", "count": 1, "values": [0] }
+  ]
+}

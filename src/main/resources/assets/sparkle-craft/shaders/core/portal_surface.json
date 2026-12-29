@@ -1,0 +1,15 @@
+{
+  "vertex": "sparkle-craft:portal_surface",
+  "fragment": "sparkle-craft:portal_surface",
+  "attributes": ["Position", "UV0"],
+  "samplers": [
+    { "name": "Mask" },
+    { "name": "Scene" }
+  ],
+  "uniforms": [
+    { "name": "PortalMatrix", "type": "matrix4x4", "count": 16, "values": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] },
+    { "name": "Reveal", "type": "float", "count": 1, "values": [0] },
+    { "name": "Opacity", "type": "float", "count": 1, "values": [1] },
+    { "name": "Seconds", "type": "float", "count": 1, "values": [0] }
+  ]
+}

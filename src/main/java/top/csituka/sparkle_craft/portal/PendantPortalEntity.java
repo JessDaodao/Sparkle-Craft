@@ -8,6 +8,7 @@ import net.minecraft.entity.data.TrackedDataHandlerRegistry;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.server.ServerTask;
 import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
@@ -16,13 +17,16 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
+import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 import org.joml.Vector3f;
 import top.csituka.sparkle_craft.item.TrianglePendantItem;
 
-import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 public final class PendantPortalEntity extends Entity {
@@ -30,17 +34,23 @@ public final class PendantPortalEntity extends Entity {
     public static final float HEIGHT = (float) (WIDTH * Math.sqrt(3) / 2);
     public static final float INNER_SCALE = 0.965f;
     public static final int FLIGHT_TICKS = 20;
-    public static final int EXPAND_TICKS = 12;
+    public static final int EXPAND_TICKS = 20;
     public static final int CLOSE_TICKS = 10;
+    private static final ChunkTicketType<UUID> APPROACH = ChunkTicketType.create("sparkle_craft_portal_approach", UUID::compareTo, 40);
     private static final TrackedData<Long> CLOSING = DataTracker.registerData(PendantPortalEntity.class, TrackedDataHandlerRegistry.LONG);
     private static final TrackedData<Long> OPENING = DataTracker.registerData(PendantPortalEntity.class, TrackedDataHandlerRegistry.LONG);
     private static final TrackedData<Vector3f> ORIGIN = DataTracker.registerData(PendantPortalEntity.class, TrackedDataHandlerRegistry.VECTOR3F);
+    private static final TrackedData<Float> FACING = DataTracker.registerData(PendantPortalEntity.class, TrackedDataHandlerRegistry.FLOAT);
+    private static final TrackedData<Optional<UUID>> PARTNER = DataTracker.registerData(PendantPortalEntity.class, TrackedDataHandlerRegistry.OPTIONAL_UUID);
+    private static final TrackedData<Boolean> REVEALED = DataTracker.registerData(PendantPortalEntity.class, TrackedDataHandlerRegistry.BOOLEAN);
 
     private UUID linkId;
     private BlockPos exit;
     private float exitYaw;
-    private Vec3d previous;
-    private Vec3d normal;
+    private final Map<UUID, Track> tracks = new HashMap<>();
+    private long nextTicket;
+
+    private record Track(Vec3d center, long tick) {}
 
     public PendantPortalEntity(EntityType<? extends PendantPortalEntity> type, World world) {
         super(type, world);
@@ -72,6 +82,8 @@ public final class PendantPortalEntity extends Entity {
         PendantPortalEntity other = new PendantPortalEntity(world, Vec3d.ofBottomCenter(landing.portalTip(world)),
                 returnYaw, home, player.getYaw());
         portal.linkId = other.linkId = portal.getUuid();
+        portal.dataTracker.set(PARTNER, Optional.of(other.getUuid()));
+        other.dataTracker.set(PARTNER, Optional.of(portal.getUuid()));
         double side = (hand == Hand.MAIN_HAND) == (player.getMainArm() == Arm.RIGHT) ? 0.36 : -0.36;
         Vec3d origin = player.getEyePos().add(forward.multiply(0.65)).add(-forward.z * side, -0.33, forward.x * side);
         portal.dataTracker.set(ORIGIN, origin.subtract(tip).toVector3f());
@@ -93,7 +105,7 @@ public final class PendantPortalEntity extends Entity {
         this(PendantTravel.PORTAL, world);
         setPosition(tip);
         setYaw(yaw);
-        normal = Vec3d.fromPolar(0, yaw);
+        dataTracker.set(FACING, yaw);
         this.exit = exit;
         exitYaw = otherYaw + 180;
         dataTracker.set(OPENING, world.getTime() + FLIGHT_TICKS);
@@ -116,10 +128,45 @@ public final class PendantPortalEntity extends Entity {
         dataTracker.startTracking(CLOSING, -1L);
         dataTracker.startTracking(OPENING, 0L);
         dataTracker.startTracking(ORIGIN, new Vector3f());
+        dataTracker.startTracking(FACING, 0f);
+        dataTracker.startTracking(PARTNER, Optional.empty());
+        dataTracker.startTracking(REVEALED, false);
     }
 
     public Vector3f origin() {
         return dataTracker.get(ORIGIN);
+    }
+
+    public float facing() {
+        return dataTracker.get(FACING);
+    }
+
+    public UUID partner() {
+        return dataTracker.get(PARTNER).orElse(null);
+    }
+
+    public boolean revealed() {
+        return dataTracker.get(REVEALED);
+    }
+
+    void hideMask() {
+        dataTracker.set(REVEALED, true);
+    }
+
+    void reveal(ServerWorld world) {
+        PortalLinks.get(world).reveal(world, linkId);
+    }
+
+    BlockPos exit() {
+        return exit;
+    }
+
+    UUID partnerId(ServerWorld world) {
+        PortalLinks.Link link = PortalLinks.get(world).find(linkId);
+        if (link == null) {
+            return null;
+        }
+        return getUuid().equals(linkId) ? link.destination() : linkId;
     }
 
     public long openingAge() {
@@ -132,13 +179,20 @@ public final class PendantPortalEntity extends Entity {
     }
 
     void beginClosing() {
+        PortalViewStream.stop(getUuid());
+        tracks.clear();
         dataTracker.set(CLOSING, getWorld().getTime());
         playSound(SoundEvents.BLOCK_BEACON_DEACTIVATE, 0.7f, 1.5f);
     }
 
     void onLoad(ServerWorld world) {
-        previous = null;
-        if (PortalLinks.get(world).find(linkId) == null) {
+        tracks.clear();
+        nextTicket = 0;
+        PortalLinks.Link link = PortalLinks.get(world).find(linkId);
+        if (link != null) {
+            dataTracker.set(PARTNER, Optional.of(getUuid().equals(linkId) ? link.destination() : linkId));
+            dataTracker.set(REVEALED, link.revealed());
+        } else {
             var server = world.getServer();
             server.send(new ServerTask(server.getTicks(), () -> {
                 if (!isRemoved() && closingAge() < 0 && PortalLinks.get(world).find(linkId) == null) {
@@ -170,40 +224,44 @@ public final class PendantPortalEntity extends Entity {
         if (open == 0) {
             playSound(SoundEvents.BLOCK_BEACON_ACTIVATE, 0.8f, 1.5f);
         }
-        ServerPlayerEntity player = world.getServer().getPlayerManager().getPlayer(link.owner());
-        if (player == null || player.getServerWorld() != world || !player.isAlive()
-                || player.isDisconnected() || player.isSpectator() || player.squaredDistanceTo(this) > 64) {
-            previous = null;
-            return;
-        }
-
-        Vec3d current = player.getBoundingBox().getCenter();
-        if (open >= EXPAND_TICKS && previous != null && crosses(previous, current)) {
-            if (DestinationSearch.safe(world, exit)) {
-                teleport(world, player, origin ? link.destination() : linkId);
-                return;
+        long now = world.getTime();
+        for (ServerPlayerEntity player : world.getPlayers()) {
+            if (!player.isAlive() || player.isDisconnected() || player.isSpectator() || player.hasVehicle()
+                    || player.isSleeping() || player.squaredDistanceTo(this) > 64) {
+                continue;
             }
-            player.sendMessage(Text.translatable("message.sparkle-craft.pendant.unsafe"), true);
+            if (now >= nextTicket) {
+                world.getChunkManager().addTicket(APPROACH, new ChunkPos(exit), 1, getUuid());
+                nextTicket = now + 20;
+            }
+            UUID id = player.getUuid();
+            Vec3d current = player.getBoundingBox().getCenter();
+            Track previous = tracks.put(id, new Track(current, now));
+            if (open < EXPAND_TICKS || previous == null || previous.tick != now - 1 || !crosses(previous.center, current)) {
+                continue;
+            }
+            UUID partner = origin ? link.destination() : linkId;
+            PendantPortalEntity other = world.getEntity(partner) instanceof PendantPortalEntity portal ? portal : null;
+            if (PortalPassage.travel(world, player, this, other, exitYaw)) {
+                tracks.remove(id);
+                if (other != null) {
+                    other.tracks.put(id, new Track(player.getBoundingBox().getCenter(), now));
+                }
+            } else {
+                player.sendMessage(Text.translatable("message.sparkle-craft.pendant.unsafe"), true);
+            }
         }
-        previous = current;
+        tracks.values().removeIf(track -> track.tick != now);
     }
 
-    private void teleport(ServerWorld world, ServerPlayerEntity player, UUID otherId) {
-        previous = null;
-        if (world.getEntity(otherId) instanceof PendantPortalEntity other) {
-            other.previous = null;
-        }
-        playSound(SoundEvents.ENTITY_ENDERMAN_TELEPORT, 0.8f, 1.2f);
-        player.stopFallFlying();
-        player.teleport(world, exit.getX() + 0.5, exit.getY(), exit.getZ() + 0.5, Set.of(), exitYaw, player.getPitch());
-        player.setVelocity(Vec3d.ZERO);
-        player.velocityModified = true;
-        player.fallDistance = 0;
+    public double signedDistance(Vec3d point) {
+        double angle = Math.toRadians(facing());
+        return (point.z - getZ()) * Math.cos(angle) - (point.x - getX()) * Math.sin(angle);
     }
 
-    private boolean crosses(Vec3d from, Vec3d to) {
-        double before = from.subtract(getPos()).dotProduct(normal);
-        double after = to.subtract(getPos()).dotProduct(normal);
+    public boolean crosses(Vec3d from, Vec3d to) {
+        double before = signedDistance(from);
+        double after = signedDistance(to);
         if ((before < 0) == (after < 0) || from.squaredDistanceTo(to) > 64) {
             return false;
         }
@@ -224,7 +282,7 @@ public final class PendantPortalEntity extends Entity {
             linkId = nbt.getUuid("Link");
             exit = BlockPos.fromLong(nbt.getLong("Exit"));
             exitYaw = nbt.getFloat("ExitYaw");
-            normal = Vec3d.fromPolar(0, getYaw());
+            dataTracker.set(FACING, getYaw());
             dataTracker.set(OPENING, nbt.getLong("Opened"));
         }
     }

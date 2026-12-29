@@ -52,6 +52,7 @@ public final class PendantTravel {
 
     public static void register() {
         Registry.register(Registries.ENTITY_TYPE, PORTAL_ID, PORTAL);
+        PortalViewStream.register();
         ServerPlayNetworking.registerGlobalReceiver(SELECT, (server, player, handler, buf, sender) -> {
             int token = buf.readInt();
             int index = buf.readVarInt();

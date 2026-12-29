@@ -13,6 +13,7 @@ import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.RotationAxis;
 import org.joml.Vector3f;
 import top.csituka.sparkle_craft.client.PendantAnimation;
+import top.csituka.sparkle_craft.client.portal.PortalWindows;
 import top.csituka.sparkle_craft.portal.PendantPortalEntity;
 import top.csituka.sparkle_craft.sparkle_craft;
 
@@ -51,8 +52,10 @@ public final class PendantPortalRenderer extends EntityRenderer<PendantPortalEnt
         matrices.push();
         matrices.translate(origin.x * (1 - travel), MathHelper.lerp(travel, origin.y, THIRD * 2),
                 origin.z * (1 - travel));
-        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-portal.getYaw()));
+        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-portal.facing()));
         matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(180 * (1 - turn)));
+        float inner = MathHelper.lerp(expansion, 0.95f, PendantPortalEntity.INNER_SCALE);
+        boolean submitted = PortalWindows.submit(portal, matrices.peek().getPositionMatrix(), expansion > 0 ? scale * inner : 0);
         matrices.scale(scale, scale, scale);
 
         MatrixStack.Entry pose = matrices.peek();
@@ -62,7 +65,6 @@ public final class PendantPortalRenderer extends EntityRenderer<PendantPortalEnt
             triangle(core, pose, depth, 11f / 16, 0.75f, 1 - expansion);
             triangle(core, pose, -depth, 11f / 16, 0.75f, 1 - expansion);
         }
-        float inner = MathHelper.lerp(expansion, 0.95f, PendantPortalEntity.INNER_SCALE);
         for (int i = 0; i < 3; i++) {
             edge(core, pose, 1, depth, 1, -depth, 2.5f, 12.5f);
             edge(core, pose, 1, depth, inner, depth, 3.5f, 13.5f);
@@ -70,10 +72,10 @@ public final class PendantPortalRenderer extends EntityRenderer<PendantPortalEnt
             edge(core, pose, inner, depth, inner, -depth, 5.5f, 13.5f);
             matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(120));
         }
-        if (expansion > 0) {
+        if (expansion > 0 && !submitted && PortalWindows.needsMask(portal)) {
             VertexConsumer surface = consumers.getBuffer(RenderLayer.getEntityTranslucentEmissive(SURFACE));
             matrices.scale(inner, inner, 1);
-            triangle(surface, matrices.peek(), 0, 1, 1, expansion);
+            triangle(surface, matrices.peek(), 0, 1, 1, 1);
         }
         matrices.pop();
     }

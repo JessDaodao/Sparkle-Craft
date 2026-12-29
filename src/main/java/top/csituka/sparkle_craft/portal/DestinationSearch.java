@@ -264,6 +264,19 @@ final class DestinationSearch {
                 || state.isOf(Blocks.SNOW) && state.getCollisionShape(world, pos).isEmpty();
     }
 
+    static boolean safePassage(ServerWorld world, BlockPos feet) {
+        if (world.getBlockState(feet).isOf(Blocks.WATER)) {
+            return safe(world, feet.up());
+        }
+        if (!clear(world, feet) || !clear(world, feet.up())) {
+            return false;
+        }
+        for (int drop = 0; drop < 3 && clear(world, feet.down()); drop++) {
+            feet = feet.down();
+        }
+        return safe(world, feet);
+    }
+
     static boolean safe(ServerWorld world, BlockPos feet) {
         if (!world.getWorldBorder().contains(feet) || !clear(world, feet) || !clear(world, feet.up())) {
             return false;

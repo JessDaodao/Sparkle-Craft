@@ -9,6 +9,7 @@ import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.block.entity.BlockEntityRendererFactories;
 import top.csituka.sparkle_craft.block.ModBlocks;
 import top.csituka.sparkle_craft.block.entity.ModBlockEntities;
+import top.csituka.sparkle_craft.client.portal.PortalWindows;
 import top.csituka.sparkle_craft.client.render.FlyBeaconBarrierRenderer;
 import top.csituka.sparkle_craft.client.render.ManaPipeBlockEntityRenderer;
 import top.csituka.sparkle_craft.client.render.ManaTankBlockEntityRenderer;
@@ -28,6 +29,7 @@ public class Client implements ClientModInitializer {
     public void onInitializeClient() {
         ModItems.TRIANGLE_PENDANT.setRenderProviderFactory(TrianglePendantRenderer::new);
         EntityRendererRegistry.register(PendantTravel.PORTAL, PendantPortalRenderer::new);
+        PortalWindows.register();
         ClientPlayNetworking.registerGlobalReceiver(PendantTravel.OPEN, (client, handler, buf, sender) -> {
             int token = buf.readInt();
             var choices = buf.readList(packet -> new PendantTravel.Destination(packet.readBoolean(), packet.readIdentifier()));
