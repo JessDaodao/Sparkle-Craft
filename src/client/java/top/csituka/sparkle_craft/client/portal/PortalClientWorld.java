@@ -11,6 +11,7 @@ import net.minecraft.fluid.FluidState;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.particle.ParticleEffect;
+import net.minecraft.registry.RegistryKeys;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvent;
 import net.minecraft.util.math.BlockPos;
@@ -32,24 +33,54 @@ import java.util.function.IntFunction;
 final class PortalClientWorld extends ClientWorld {
     private static final int MAX_DUST = 512;
     final List<BlockDustParticle> dust = new ArrayList<>();
-    private final PortalRegion region;
+    final PortalRegion region;
     private final IntFunction<Entity> entities;
     private final WorldChunk[] chunks = new WorldChunk[PortalViewStream.COLUMN_COUNT];
+    private boolean daylightCycle;
 
-    PortalClientWorld(MinecraftClient client, PortalRegion region, IntFunction<Entity> entities) {
+    PortalClientWorld(MinecraftClient client, PortalViewStream.Environment environment, IntFunction<Entity> entities) {
         super(client.getNetworkHandler(),
-                new Properties(region.world.getDifficulty(), region.world.getLevelProperties().isHardcore(), false),
-                region.world.getRegistryKey(), region.world.getDimensionEntry(), 2, 2,
-                () -> DummyProfiler.INSTANCE, client.worldRenderer, region.world.isDebugWorld(), 0);
-        this.region = region;
+                new Properties(client.world.getDifficulty(), client.world.getLevelProperties().isHardcore(), false),
+                environment.dimension(), client.world.getRegistryManager().get(RegistryKeys.DIMENSION_TYPE).entryOf(environment.type()),
+                2, 2, () -> DummyProfiler.INSTANCE, client.worldRenderer, false, environment.biomeSeed());
+        region = new PortalRegion(this, environment.exit(), environment.tip(), environment.yaw());
         this.entities = entities;
-        setScoreboard(region.world.getScoreboard());
-        tickPreview();
+        setScoreboard(client.world.getScoreboard());
+        synchronize(environment);
+    }
+
+    void synchronize(PortalViewStream.Environment environment) {
+        daylightCycle = environment.daylightCycle();
+        setTime(environment.time());
+        getLevelProperties().setTimeOfDay(environment.day());
+        setRainGradient(environment.rain());
+        setThunderGradient(environment.rain() == 0 ? 0 : environment.thunder() / environment.rain());
+        calculateAmbientDarkness();
+    }
+
+    void seedWorld(ClientWorld world) {
+        world.setTime(getTime());
+        world.getLevelProperties().setTimeOfDay(getTimeOfDay());
+        float rain = getRainGradient(1);
+        world.setRainGradient(rain);
+        world.setThunderGradient(rain == 0 ? 0 : getThunderGradient(1) / rain);
+        world.calculateAmbientDarkness();
     }
 
     void tickPreview() {
-        setTime(region.world.getTime());
-        getLevelProperties().setTimeOfDay(region.world.getTimeOfDay());
+        ClientWorld live = MinecraftClient.getInstance().world;
+        if (live.getRegistryKey() == getRegistryKey()) {
+            setTime(live.getTime());
+            getLevelProperties().setTimeOfDay(live.getTimeOfDay());
+            setLightningTicksLeft(live.getLightningTicksLeft());
+        } else {
+            setTime(getTime() + 1);
+            if (daylightCycle) {
+                getLevelProperties().setTimeOfDay(getTimeOfDay() + 1);
+            }
+            setLightningTicksLeft(0);
+        }
+        calculateAmbientDarkness();
         dust.removeIf(particle -> {
             particle.tick();
             return !particle.isAlive();
@@ -138,11 +169,6 @@ final class PortalClientWorld extends ClientWorld {
     @Override
     public LightingProvider getLightingProvider() {
         return region.getLightingProvider();
-    }
-
-    @Override
-    public int getAmbientDarkness() {
-        return region.world.getAmbientDarkness();
     }
 
     @Override

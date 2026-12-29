@@ -17,6 +17,7 @@ import net.minecraft.network.packet.s2c.play.BlockUpdateS2CPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.GameRules;
 import org.joml.Matrix4f;
 import top.csituka.sparkle_craft.portal.PendantPortalEntity;
 import top.csituka.sparkle_craft.portal.PortalEntityStream;
@@ -50,21 +51,28 @@ public final class PortalWindows {
     public static void register() {
         PortalScene.register();
         PortalMovement.register();
+        ClientPlayNetworking.registerGlobalReceiver(PortalViewStream.ENVIRONMENT, (client, handler, buf, sender) -> {
+            UUID id = buf.readUuid();
+            int token = buf.readInt();
+            var environment = PortalViewStream.Environment.read(buf);
+            client.execute(() -> {
+                View view = VIEWS.get(id);
+                if (client.getNetworkHandler() == handler && view != null && view.watching && view.token == token
+                        && view.world == client.world && !view.failed) {
+                    view.initialize(client, environment);
+                }
+            });
+        });
         ClientPlayNetworking.registerGlobalReceiver(PortalViewStream.COLUMN, (client, handler, buf, sender) -> {
             UUID id = buf.readUuid();
             int token = buf.readInt();
-            BlockPos exit = buf.readBlockPos();
-            BlockPos home = buf.readBlockPos();
-            Vec3d tip = new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble());
-            float yaw = buf.readFloat();
             int index = buf.readUnsignedByte();
             byte[] bytes = buf.readByteArray(PortalViewStream.MAX_COLUMN_BYTES);
             client.execute(() -> {
                 View view = VIEWS.get(id);
-                if (client.getNetworkHandler() == handler && view != null && view.watching && view.token == token
-                        && view.world == client.world && index < PortalViewStream.COLUMN_COUNT) {
-                    view.home = home;
-                    view.receive(client, exit, tip, yaw, index, bytes);
+                if (client.getNetworkHandler() == handler && view != null && view.active(client, token)
+                        && index < PortalViewStream.COLUMN_COUNT) {
+                    view.receive(index, bytes);
                 }
             });
         });
@@ -91,7 +99,7 @@ public final class PortalWindows {
             client.execute(() -> {
                 View view = VIEWS.get(id);
                 if (client.getNetworkHandler() == handler && view != null && view.active(client, token)) {
-                    view.entities.receive(client, view.region, bytes);
+                    view.entities.receive(client, bytes);
                 }
             });
         });
@@ -137,7 +145,10 @@ public final class PortalWindows {
             }
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(() -> clear(false)));
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> clear(false));
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            clear(false);
+            PortalLightmap.close();
+        });
     }
 
     static boolean needsMask(PendantPortalEntity portal) {
@@ -278,7 +289,10 @@ public final class PortalWindows {
             if (view != null) {
                 view.portal = nearest;
                 if (reverse != null && !reverse.failed && reverse.region == null && view.home != null) {
-                    reverse.region = new PortalRegion(client.world, view.home, nearest.getPos(), nearest.facing());
+                    ClientWorld local = client.world;
+                    reverse.initialize(client, new PortalViewStream.Environment(local.getRegistryKey(), local.getDimensionKey(),
+                            0, view.home, view.exit, nearest.getPos(), nearest.facing(), local.getTime(), local.getTimeOfDay(),
+                            local.getGameRules().getBoolean(GameRules.DO_DAYLIGHT_CYCLE), local.getRainGradient(1), local.getThunderGradient(1)));
                 }
             }
         }
@@ -361,6 +375,25 @@ public final class PortalWindows {
         return reverse != null && reverse.world == view.world && reverse.partner.equals(view.id) ? reverse : null;
     }
 
+    static void switchWorld(ClientWorld world, UUID source, UUID destination) {
+        PORTAL_IDS.clear();
+        approaching = null;
+        View arrival = VIEWS.get(source);
+        if (arrival != null && arrival.entities.world != null && arrival.entities.world.getRegistryKey() == world.getRegistryKey()) {
+            arrival.entities.world.seedWorld(world);
+        }
+        VIEWS.values().removeIf(view -> {
+            if (view.id.equals(source) || view.id.equals(destination)) {
+                view.portal = null;
+                view.world = world;
+                view.lastSeen = ticks;
+                return false;
+            }
+            view.close(true);
+            return true;
+        });
+    }
+
     static void arrive(UUID source, UUID destination) {
         View view = VIEWS.get(source);
         if (passage != null && passage.view == view && !passage.confirmed) {
@@ -368,7 +401,8 @@ public final class PortalWindows {
         } else {
             endPassage();
         }
-        if (view != null && view.partner.equals(destination) && view.displayable()) {
+        if (view != null && view.partner.equals(destination) && view.displayable()
+                && view.region.world.getRegistryKey() == view.world.getRegistryKey()) {
             track(destination, source, view.world, List.of(source, destination));
             passage = new PortalHandoff(view, true, false);
         } else {
@@ -403,15 +437,17 @@ public final class PortalWindows {
     static final class View {
         private final UUID id;
         private final UUID partner;
-        private final ClientWorld world;
+        private ClientWorld world;
         PendantPortalEntity portal;
         private int token;
         private boolean watching;
         private BlockPos home;
+        private BlockPos exit;
         private int cursor;
         private final BitSet received = new BitSet(PortalViewStream.COLUMN_COUNT);
         private final BitSet streamed = new BitSet(PortalViewStream.COLUMN_COUNT);
         private boolean acknowledged;
+        final PortalSky sky = new PortalSky();
         final PortalTerrain terrain = new PortalTerrain();
         final PortalEntities entities = new PortalEntities();
         final PortalObjects objects = new PortalObjects();
@@ -443,6 +479,7 @@ public final class PortalWindows {
             this.watching = watching;
             var buf = PacketByteBufs.create();
             buf.writeUuid(id);
+            buf.writeUuid(partner);
             buf.writeInt(token);
             buf.writeBoolean(watching);
             ClientPlayNetworking.send(PortalViewStream.WATCH, buf);
@@ -463,7 +500,8 @@ public final class PortalWindows {
         }
 
         private void capture(MinecraftClient client) {
-            if (region == null || received.cardinality() == PortalViewStream.COLUMN_COUNT) {
+            if (region == null || world.getRegistryKey() != region.world.getRegistryKey()
+                    || received.cardinality() == PortalViewStream.COLUMN_COUNT) {
                 return;
             }
             try {
@@ -529,14 +567,18 @@ public final class PortalWindows {
             terrain.changed(region, index, changes);
         }
 
-        private void receive(MinecraftClient client, BlockPos exit, Vec3d tip, float yaw, int index, byte[] bytes) {
-            if (failed || portal != null && (portal.isRemoved() || portal.closingAge() >= 0)) {
-                return;
-            }
+        private void initialize(MinecraftClient client, PortalViewStream.Environment environment) {
             try {
-                if (region == null) {
-                    region = new PortalRegion(client.world, exit, tip, yaw);
-                }
+                home = environment.home();
+                exit = environment.exit();
+                region = entities.initialize(client, environment);
+            } catch (RuntimeException e) {
+                fail(e);
+            }
+        }
+
+        private void receive(int index, byte[] bytes) {
+            try {
                 accept(index, bytes);
                 streamed.set(index);
                 acknowledgeReveal();
@@ -625,8 +667,10 @@ public final class PortalWindows {
             }
             failed = true;
             failedAt = ticks;
+            sky.close();
             terrain.close();
             entities.clear();
+            entities.world = null;
             breaking.clear();
             region = null;
         }

@@ -61,10 +61,16 @@ final class PortalRegion implements BlockRenderView {
 
     PortalRegion(ClientWorld world, BlockPos exit, Vec3d tip, float yaw) {
         this(world, exit, tip.add(0, PendantPortalEntity.HEIGHT * 2 / 3, 0), yaw, new Column[COLUMN_COUNT],
-                MinecraftClient.getInstance().options.getBiomeBlendRadius().getValue());
+                MinecraftClient.getInstance().options.getBiomeBlendRadius().getValue(), biomeAccess(world));
     }
 
-    private PortalRegion(ClientWorld world, BlockPos exit, Vec3d center, float yaw, Column[] columns, int blend) {
+    private static BiomeAccess biomeAccess(ClientWorld world) {
+        ClientWorld live = MinecraftClient.getInstance().world;
+        return (live != null && live.getRegistryKey() == world.getRegistryKey() ? live : world).getBiomeAccess();
+    }
+
+    private PortalRegion(ClientWorld world, BlockPos exit, Vec3d center, float yaw, Column[] columns, int blend,
+                         BiomeAccess access) {
         this.world = world;
         this.exit = exit;
         this.center = center;
@@ -74,14 +80,14 @@ final class PortalRegion implements BlockRenderView {
         minZ = (exit.getZ() >> 4) - RADIUS;
         height = Math.min(world.getTopSectionCoord(), (exit.getY() >> 4) + RADIUS + 1) - minY;
         this.columns = columns;
-        biomes = world.getBiomeAccess().withSource(this::biomeAt);
+        biomes = access.withSource(this::biomeAt);
         this.blend = blend;
         sky = new Light(LightType.SKY);
         block = new Light(LightType.BLOCK);
     }
 
     PortalRegion snapshot() {
-        return new PortalRegion(world, exit, center, yaw, columns.clone(), blend);
+        return new PortalRegion(world, exit, center, yaw, columns.clone(), blend, biomes);
     }
 
     boolean hasNeighbors(int x, int z) {
@@ -130,6 +136,9 @@ final class PortalRegion implements BlockRenderView {
             short[] top = new short[256];
             for (int i = 0; i < top.length; i++) {
                 top[i] = buf.readShort();
+            }
+            if (columns[index] != null && Arrays.equals(columns[index].top, top)) {
+                top = columns[index].top;
             }
             Map<BlockPos, BlockEntity> entities = new HashMap<>();
             int count = buf.readUnsignedShort();

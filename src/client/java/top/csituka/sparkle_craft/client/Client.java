@@ -23,6 +23,7 @@ import top.csituka.sparkle_craft.client.screen.ManaTankScreen;
 import top.csituka.sparkle_craft.client.screen.PendantScreen;
 import top.csituka.sparkle_craft.item.ModItems;
 import top.csituka.sparkle_craft.portal.PendantTravel;
+import top.csituka.sparkle_craft.portal.PendantWaypoint;
 import top.csituka.sparkle_craft.screen.ModScreenHandlers;
 
 public class Client implements ClientModInitializer {
@@ -35,10 +36,20 @@ public class Client implements ClientModInitializer {
         PortalWindows.register();
         ClientPlayNetworking.registerGlobalReceiver(PendantTravel.OPEN, (client, handler, buf, sender) -> {
             int token = buf.readInt();
-            var choices = buf.readList(packet -> new PendantTravel.Destination(packet.readBoolean(), packet.readIdentifier()));
+            var dimensions = buf.readList(PendantTravel.Destinations::read);
             client.execute(() -> {
-                if (client.world != null && client.getNetworkHandler() == handler) {
-                    client.setScreen(new PendantScreen(token, choices));
+                if (client.world != null && client.getNetworkHandler() == handler && !dimensions.isEmpty()) {
+                    client.setScreen(new PendantScreen(token, dimensions));
+                }
+            });
+        });
+        ClientPlayNetworking.registerGlobalReceiver(PendantTravel.WAYPOINTS, (client, handler, buf, sender) -> {
+            int token = buf.readInt();
+            int dimension = buf.readVarInt();
+            var points = PendantWaypoint.readList(buf);
+            client.execute(() -> {
+                if (client.getNetworkHandler() == handler && client.currentScreen instanceof PendantScreen screen) {
+                    screen.updateWaypoints(token, dimension, points);
                 }
             });
         });

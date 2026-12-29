@@ -16,11 +16,13 @@ import net.minecraft.world.Heightmap;
 import net.minecraft.world.StructurePresence;
 import net.minecraft.world.biome.source.BiomeCoords;
 import net.minecraft.world.chunk.ChunkStatus;
+import net.minecraft.world.dimension.DimensionType;
 import net.minecraft.world.gen.chunk.placement.ConcentricRingsStructurePlacement;
 import net.minecraft.world.gen.chunk.placement.RandomSpreadStructurePlacement;
 import net.minecraft.world.gen.chunk.placement.StructurePlacement;
 import net.minecraft.world.gen.structure.Structure;
 import top.csituka.sparkle_craft.portal.PendantTravel.Destination;
+import top.csituka.sparkle_craft.portal.PendantTravel.Place;
 
 import java.util.Comparator;
 import java.util.Iterator;
@@ -44,6 +46,7 @@ final class DestinationSearch {
     private static final ChunkTicketType<Integer> TICKET =
             ChunkTicketType.create("sparkle_craft_pendant", Integer::compare, 1200);
     private final ServerWorld world;
+    private final boolean crossDimension;
     private final Vec3d originTip;
     private final Direction preferredDirection;
     private final Destination destination;
@@ -59,21 +62,28 @@ final class DestinationSearch {
     private BlockBox bounds;
     private int attempts;
 
-    DestinationSearch(ServerPlayerEntity player, Destination destination) {
-        world = player.getServerWorld();
-        BlockPos origin = player.getBlockPos();
+    DestinationSearch(ServerPlayerEntity player, ServerWorld world, Destination destination) {
+        this.world = world;
+        crossDimension = world != player.getServerWorld();
+        double scale = DimensionType.getCoordinateScaleFactor(player.getWorld().getDimension(), world.getDimension());
+        BlockPos origin = crossDimension
+                ? world.getWorldBorder().clamp(player.getX() * scale, player.getY(), player.getZ() * scale)
+                : player.getBlockPos();
         originTip = PendantPortalEntity.tipFor(player);
         preferredDirection = Direction.fromRotation(player.getYaw()).getOpposite();
         this.destination = destination;
         ticketId = player.getId();
-        ceiling = world.getDimension().hasCeiling()
-                ? world.getBottomY() + world.getLogicalHeight() - 2 : world.getTopY() - 2;
+        ceiling = PendantWaypoint.maxFeetY(world);
         sampleHeights = MathHelper.stream(MathHelper.clamp(origin.getY(), world.getBottomY(), ceiling),
                 world.getBottomY(), ceiling, 40).toArray();
         ChunkPos center = new ChunkPos(origin);
-        if (destination.structure()) {
+        if (destination instanceof PendantWaypoint point) {
+            structure = null;
+            placements = List.of();
+            candidates = List.of(new ChunkPos(point.pos())).iterator();
+        } else if (destination instanceof Place place && place.structure()) {
             var registry = world.getRegistryManager().get(RegistryKeys.STRUCTURE);
-            structure = registry.getOrEmpty(destination.id()).orElseThrow();
+            structure = registry.getOrEmpty(place.id()).orElseThrow();
             var calculator = world.getChunkManager().getStructurePlacementCalculator();
             placements = calculator.getPlacements(registry.getEntry(structure));
             Stream<ChunkPos> positions = Stream.empty();
@@ -103,6 +113,10 @@ final class DestinationSearch {
         }
     }
 
+    ServerWorld world() {
+        return world;
+    }
+
     private static Stream<BlockPos.Mutable> spiral(int radius) {
         return StreamSupport.stream(BlockPos.iterateInSquare(BlockPos.ORIGIN, radius,
                 Direction.EAST, Direction.SOUTH).spliterator(), false);
@@ -112,10 +126,37 @@ final class DestinationSearch {
         return loading == null && (attempts >= 8 || !candidates.hasNext());
     }
 
+    boolean isWaypoint() {
+        return destination instanceof PendantWaypoint;
+    }
+
+    private int ticketRadius() {
+        return isWaypoint() ? 2 : 1;
+    }
+
+    private boolean chunksReady() {
+        int radius = ticketRadius() - 1;
+        for (int x = loading.x - radius; x <= loading.x + radius; x++) {
+            for (int z = loading.z - radius; z <= loading.z + radius; z++) {
+                if (world.getChunkManager().getWorldChunk(x, z) == null) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     Landing tick() {
         if (loading != null) {
-            if (world.getChunkManager().getWorldChunk(loading.x, loading.z) == null) {
+            if (!chunksReady()) {
                 return null;
+            }
+            if (destination instanceof PendantWaypoint point) {
+                Landing landing = checkLanding(point.pos());
+                if (landing == null) {
+                    release();
+                }
+                return landing;
             }
             return findLanding();
         }
@@ -127,7 +168,7 @@ final class DestinationSearch {
                 continue;
             }
             if (structure == null) {
-                if (!hasBiome(candidate)) {
+                if (destination instanceof Place place && !hasBiome(candidate, place)) {
                     continue;
                 }
             } else {
@@ -153,19 +194,21 @@ final class DestinationSearch {
             attempts++;
             loading = candidate;
             fallback = null;
-            BlockPos center = bounds == null ? loading.getCenterAtY(0) : bounds.getCenter();
-            columns = BlockPos.iterateOutwards(center, 15, 0, 15).iterator();
-            world.getChunkManager().addTicket(TICKET, loading, 1, ticketId);
+            if (!isWaypoint()) {
+                BlockPos center = bounds == null ? loading.getCenterAtY(0) : bounds.getCenter();
+                columns = BlockPos.iterateOutwards(center, 15, 0, 15).iterator();
+            }
+            world.getChunkManager().addTicket(TICKET, loading, ticketRadius(), ticketId);
             break;
         }
         return null;
     }
 
-    private boolean hasBiome(ChunkPos chunk) {
+    private boolean hasBiome(ChunkPos chunk, Place place) {
         int x = BiomeCoords.fromBlock(chunk.getCenterX());
         int z = BiomeCoords.fromBlock(chunk.getCenterZ());
         for (int y : sampleHeights) {
-            if (world.getGeneratorStoredBiome(x, BiomeCoords.fromBlock(y), z).matchesId(destination.id())) {
+            if (world.getGeneratorStoredBiome(x, BiomeCoords.fromBlock(y), z).matchesId(place.id())) {
                 return true;
             }
         }
@@ -212,13 +255,17 @@ final class DestinationSearch {
         return fallback;
     }
 
+    static boolean tooClose(BlockPos feet, Vec3d tip) {
+        return tip.squaredDistanceTo(Vec3d.ofBottomCenter(feet)) < 12 * 12;
+    }
+
     private boolean validExit(BlockPos feet, Vec3d tip) {
-        return safe(world, feet) && (structure != null || world.getBiome(feet).matchesId(destination.id()))
-                && tip.squaredDistanceTo(Vec3d.ofBottomCenter(feet)) >= 12 * 12;
+        return (crossDimension || !tooClose(feet, tip)) && safe(world, feet) && (!(destination instanceof Place place)
+                || place.structure() || world.getBiome(feet).matchesId(place.id()));
     }
 
     boolean stillValid(Landing landing, Vec3d tip) {
-        return validExit(landing.feet(), tip) && landing.hasPassage(world);
+        return validExit(landing.feet(), tip) && landing.hasPassage(world) && (!isWaypoint() || fitsTriangle(landing));
     }
 
     private Landing checkLanding(BlockPos feet) {
@@ -229,13 +276,13 @@ final class DestinationSearch {
         for (int i = 0; i < 4; i++, direction = direction.rotateYClockwise()) {
             BlockPos farSide = feet.offset(direction, 3);
             Landing landing = new Landing(feet.toImmutable(), direction);
-            if (!loading.equals(new ChunkPos(farSide)) || !landing.hasPassage(world)) {
+            if ((!isWaypoint() && !loading.equals(new ChunkPos(farSide))) || !landing.hasPassage(world)) {
                 continue;
             }
             if (fitsTriangle(landing)) {
                 return landing;
             }
-            if (fallback == null) {
+            if (!isWaypoint() && fallback == null) {
                 fallback = landing;
             }
         }
@@ -244,8 +291,8 @@ final class DestinationSearch {
 
     private boolean fitsTriangle(Landing landing) {
         BlockPos tip = landing.portalTip();
-        return loading.equals(new ChunkPos(tip)) && portalAnchor(world, tip)
-                && portalFits(world, Vec3d.ofBottomCenter(tip), landing.towardPortal().asRotation(), loading);
+        return (isWaypoint() || loading.equals(new ChunkPos(tip))) && portalAnchor(world, tip)
+                && portalFits(world, Vec3d.ofBottomCenter(tip), landing.towardPortal().asRotation(), isWaypoint() ? null : loading);
     }
 
     static boolean portalFits(ServerWorld world, Vec3d tip, float yaw, ChunkPos only) {
@@ -281,7 +328,7 @@ final class DestinationSearch {
                     if (only != null && !only.equals(new ChunkPos(pos))) {
                         return false;
                     }
-                    if (!clear(world, pos)) {
+                    if (!world.isInBuildLimit(pos) || !world.getWorldBorder().contains(pos) || !clear(world, pos)) {
                         return false;
                     }
                 }
@@ -332,7 +379,7 @@ final class DestinationSearch {
 
     void release() {
         if (loading != null) {
-            world.getChunkManager().removeTicket(TICKET, loading, 1, ticketId);
+            world.getChunkManager().removeTicket(TICKET, loading, ticketRadius(), ticketId);
             loading = null;
         }
     }

@@ -9,6 +9,8 @@ import net.minecraft.network.packet.s2c.play.BundleS2CPacket;
 import net.minecraft.network.packet.s2c.play.ChunkDataS2CPacket;
 import net.minecraft.network.packet.s2c.play.ChunkRenderDistanceCenterS2CPacket;
 import net.minecraft.network.packet.s2c.play.PositionFlag;
+import net.minecraft.registry.RegistryKey;
+import net.minecraft.registry.RegistryKeys;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.server.world.ThreadedAnvilChunkStorage;
@@ -18,15 +20,20 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.World;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
-public record PortalPassage(UUID source, UUID destination, Vec3d target, Vec3d offset, float turn) {
+public record PortalPassage(UUID source, UUID destination, RegistryKey<World> dimension,
+                            Vec3d target, Vec3d offset, float turn, boolean aligned) {
     public static final Identifier CROSS = new Identifier(sparkle_craft.MOD_ID, "portal_cross");
     private static final double MIN_DEPTH = 1e-4;
+    private static final Set<ServerPlayerEntity> ARRIVING = new HashSet<>();
 
     static boolean travel(ServerWorld world, ServerPlayerEntity player, PendantPortalEntity from,
                           PendantPortalEntity to, float exitYaw) {
@@ -46,15 +53,23 @@ public record PortalPassage(UUID source, UUID destination, Vec3d target, Vec3d o
         float yaw = player.getYaw() + turn;
         Vec3d velocity = PortalTransform.rotate(player.getVelocity(), turn);
         boolean notify = ServerPlayNetworking.canSend(player, CROSS);
+        boolean changingWorld = world != player.getServerWorld();
         if (notify) {
-            if (aligned) {
-                sendLandingChunks(world, player, target);
+            if (aligned && !changingWorld) {
+                sendLandingChunks(world, player, target, false);
             }
-            new PortalPassage(from.getUuid(), from.partner(), target, target.subtract(player.getPos()),
-                    yaw - player.getYaw()).send(player);
+            new PortalPassage(from.getUuid(), from.partner(), world.getRegistryKey(), target, target.subtract(player.getPos()),
+                    yaw - player.getYaw(), aligned).send(player);
         }
-        player.teleport(world, target.x, target.y, target.z, aligned && notify ? PositionFlag.VALUES : PositionFlag.ROT,
-                yaw, player.getPitch());
+        if (notify && changingWorld) {
+            ARRIVING.add(player);
+        }
+        try {
+            player.teleport(world, target.x, target.y, target.z, aligned && notify ? PositionFlag.VALUES : PositionFlag.ROT,
+                    yaw, player.getPitch());
+        } finally {
+            ARRIVING.remove(player);
+        }
         player.networkHandler.syncWithPlayerPosition();
         player.setVelocity(velocity);
         player.fallDistance = 0;
@@ -80,14 +95,20 @@ public record PortalPassage(UUID source, UUID destination, Vec3d target, Vec3d o
                 && world.isSpaceEmpty(player, box);
     }
 
-    private static void sendLandingChunks(ServerWorld world, ServerPlayerEntity player, Vec3d target) {
+    public static void prepareArrival(ServerWorld world, ServerPlayerEntity player) {
+        if (ARRIVING.remove(player)) {
+            sendLandingChunks(world, player, player.getPos(), true);
+        }
+    }
+
+    private static void sendLandingChunks(ServerWorld world, ServerPlayerEntity player, Vec3d target, boolean changingWorld) {
         ChunkPos center = new ChunkPos(BlockPos.ofFloored(target));
         ChunkPos old = player.getWatchedSection().toChunkPos();
         int distance = world.getServer().getPlayerManager().getViewDistance();
         List<Packet<ClientPlayPacketListener>> packets = new ArrayList<>();
         for (int x = MathHelper.floor(target.x - 2) >> 4; x <= MathHelper.floor(target.x + 2) >> 4; x++) {
             for (int z = MathHelper.floor(target.z - 2) >> 4; z <= MathHelper.floor(target.z + 2) >> 4; z++) {
-                if (ThreadedAnvilChunkStorage.isWithinDistance(x, z, old.x, old.z, distance)) {
+                if (!changingWorld && ThreadedAnvilChunkStorage.isWithinDistance(x, z, old.x, old.z, distance)) {
                     continue;
                 }
                 var chunk = world.getChunkManager().getWorldChunk(x, z);
@@ -108,6 +129,7 @@ public record PortalPassage(UUID source, UUID destination, Vec3d target, Vec3d o
         PacketByteBuf buf = PacketByteBufs.create();
         buf.writeUuid(source);
         buf.writeUuid(destination);
+        buf.writeRegistryKey(dimension);
         buf.writeDouble(target.x);
         buf.writeDouble(target.y);
         buf.writeDouble(target.z);
@@ -115,11 +137,13 @@ public record PortalPassage(UUID source, UUID destination, Vec3d target, Vec3d o
         buf.writeDouble(offset.y);
         buf.writeDouble(offset.z);
         buf.writeFloat(turn);
+        buf.writeBoolean(aligned);
         ServerPlayNetworking.send(player, CROSS, buf);
     }
 
     public static PortalPassage read(PacketByteBuf buf) {
-        return new PortalPassage(buf.readUuid(), buf.readUuid(), new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble()),
-                new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble()), buf.readFloat());
+        return new PortalPassage(buf.readUuid(), buf.readUuid(), buf.readRegistryKey(RegistryKeys.WORLD),
+                new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble()),
+                new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble()), buf.readFloat(), buf.readBoolean());
     }
 }

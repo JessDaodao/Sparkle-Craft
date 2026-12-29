@@ -56,7 +56,8 @@ final class PortalHandoff {
     }
 
     boolean valid(MinecraftClient client) {
-        if (client.player != player || !eligible(client) || !view.displayable() || view.region.world != client.world
+        if (client.player != player || !eligible(client) || !view.displayable()
+                || confirmed && view.region.world.getRegistryKey() != client.world.getRegistryKey()
                 || (reverse != null && reverse.portal != null && reverse.portal.closingAge() >= 0)) {
             return false;
         }
@@ -105,7 +106,8 @@ final class PortalHandoff {
     private boolean terrainReady(MinecraftClient client, Vec3d eye, float yaw) {
         Vec3d forward = Vec3d.fromPolar(0, yaw);
         Vec3d ahead = eye.add(forward.multiply(12));
-        return reverse != null && reverse.portal != null && !reverse.portal.isRemoved() && reverse.portal.partner() != null
+        return reverse != null && reverse.displayable() && reverse.portal != null && !reverse.portal.isRemoved()
+                && reverse.portal.partner() != null && reverse.portal.openingAge() >= PendantPortalEntity.EXPAND_TICKS
                 && client.worldRenderer.isRenderingReady(reverse.portal.getBlockPos())
                 && columnReady(client, player.getPos().add(0, -0.01, 0)) && columnReady(client, ahead)
                 && columnReady(client, ahead.add(-forward.z * 6, 0, forward.x * 6))

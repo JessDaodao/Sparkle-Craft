@@ -30,7 +30,7 @@ final class PortalRenderState implements AutoCloseable {
     private final int dstAlpha = GL11.glGetInteger(GL14.GL_BLEND_DST_ALPHA);
     private final int[] textures = new int[12];
     private final int activeTexture = GlStateManager._getActiveTexture();
-    private final int[] bound = new int[4];
+    private final int[] bound = new int[5];
     private final ShaderProgram shader = RenderSystem.getShader();
 
     PortalRenderState() {

@@ -158,7 +158,7 @@ final class PortalScene {
         RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, MinecraftClient.IS_SYSTEM_MAC);
         RenderSystem.disableDepthTest();
         RenderSystem.disableCull();
-        Vector3f fog = PortalSky.configure(sky, view.region, camera, context.tickDelta());
+        Vector3f fog = view.sky.configure(sky, view.region, camera, context.tickDelta(), view.terrain.ready());
         QUAD.begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION);
         QUAD.vertex(-1, -1, 0).next();
         QUAD.vertex(1, -1, 0).next();
@@ -166,6 +166,16 @@ final class PortalScene {
         QUAD.vertex(-1, 1, 0).next();
         drawQuad(sky, false);
 
+        try {
+            PortalLightmap.begin(view.region.world, context.tickDelta());
+            drawWorld(context, view, camera, output, passage, window, fog);
+        } finally {
+            PortalLightmap.end();
+        }
+    }
+
+    private static void drawWorld(WorldRenderContext context, PortalWindows.View view, PortalCamera camera,
+                                  SimpleFramebuffer output, PortalHandoff passage, ReturnSurface window, Vector3f fog) {
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);
         RenderSystem.enableCull();
@@ -177,6 +187,7 @@ final class PortalScene {
         terrain.projectionMat.set(camera.projection);
         terrain.getUniform("Through").set(camera.through);
         terrain.getUniform("Horizon").set(fog);
+        terrain.getUniform("CaveFog").set(view.sky.caveFog());
         terrain.getUniform("Range").set(PortalTerrain.RANGE);
         drawTerrain(meshes, false);
         if (window != null) {

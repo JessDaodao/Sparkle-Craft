@@ -16,6 +16,8 @@ import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.s2c.play.BlockBreakingProgressS2CPacket;
 import net.minecraft.network.packet.s2c.play.BlockUpdateS2CPacket;
 import net.minecraft.registry.Registries;
+import net.minecraft.registry.RegistryKey;
+import net.minecraft.registry.RegistryKeys;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ChunkTicketType;
 import net.minecraft.server.world.ServerChunkManager;
@@ -24,12 +26,17 @@ import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.ChunkSectionPos;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.GameRules;
 import net.minecraft.world.Heightmap;
 import net.minecraft.world.LightType;
+import net.minecraft.world.World;
+import net.minecraft.world.biome.source.BiomeAccess;
 import net.minecraft.world.chunk.ChunkNibbleArray;
 import net.minecraft.world.chunk.WorldChunk;
 import net.minecraft.world.chunk.light.ChunkLightingView;
 import net.minecraft.world.chunk.light.LightingProvider;
+import net.minecraft.world.dimension.DimensionType;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 import java.util.Arrays;
@@ -45,6 +52,7 @@ import java.util.stream.IntStream;
 public final class PortalViewStream {
     public static final Identifier WATCH = new Identifier(sparkle_craft.MOD_ID, "portal_watch");
     public static final Identifier REVEAL = new Identifier(sparkle_craft.MOD_ID, "portal_reveal");
+    public static final Identifier ENVIRONMENT = new Identifier(sparkle_craft.MOD_ID, "portal_environment");
     public static final Identifier COLUMN = new Identifier(sparkle_craft.MOD_ID, "portal_column");
     public static final Identifier BLOCKS = new Identifier(sparkle_craft.MOD_ID, "portal_blocks");
     public static final int MAX_BLOCK_CHANGES = 2048;
@@ -84,12 +92,40 @@ public final class PortalViewStream {
     private int missing = COLUMN_COUNT;
     private int refreshAt;
 
+    public record Environment(RegistryKey<World> dimension, RegistryKey<DimensionType> type, long biomeSeed,
+                              BlockPos exit, BlockPos home, Vec3d tip, float yaw, long time, long day,
+                              boolean daylightCycle, float rain, float thunder) {
+        private static void write(PacketByteBuf buf, ServerWorld world, PendantPortalEntity source, PendantPortalEntity other) {
+            buf.writeRegistryKey(world.getRegistryKey());
+            buf.writeRegistryKey(world.getDimensionKey());
+            buf.writeLong(BiomeAccess.hashSeed(world.getSeed()));
+            buf.writeBlockPos(source.exit());
+            buf.writeBlockPos(other.exit());
+            buf.writeDouble(other.getX());
+            buf.writeDouble(other.getY());
+            buf.writeDouble(other.getZ());
+            buf.writeFloat(other.facing());
+            buf.writeLong(world.getTime());
+            buf.writeLong(world.getTimeOfDay());
+            buf.writeBoolean(world.getGameRules().getBoolean(GameRules.DO_DAYLIGHT_CYCLE));
+            buf.writeFloat(world.getRainGradient(1));
+            buf.writeFloat(world.getThunderGradient(1));
+        }
+
+        public static Environment read(PacketByteBuf buf) {
+            return new Environment(buf.readRegistryKey(RegistryKeys.WORLD), buf.readRegistryKey(RegistryKeys.DIMENSION_TYPE),
+                    buf.readLong(), buf.readBlockPos(), buf.readBlockPos(), new Vec3d(buf.readDouble(), buf.readDouble(), buf.readDouble()),
+                    buf.readFloat(), buf.readLong(), buf.readLong(), buf.readBoolean(), buf.readFloat(), buf.readFloat());
+        }
+    }
+
     static void register() {
         ServerPlayNetworking.registerGlobalReceiver(WATCH, (server, player, handler, buf, sender) -> {
             UUID id = buf.readUuid();
+            UUID partner = buf.readUuid();
             int token = buf.readInt();
             boolean watching = buf.readBoolean();
-            server.execute(() -> watch(player, id, token, watching));
+            server.execute(() -> watch(player, id, partner, token, watching));
         });
         ServerPlayNetworking.registerGlobalReceiver(REVEAL, (server, player, handler, buf, sender) -> {
             UUID id = buf.readUuid();
@@ -98,7 +134,8 @@ public final class PortalViewStream {
                 PortalViewStream stream = STREAMS.get(id);
                 Viewer viewer = stream == null ? null : stream.viewers.get(player);
                 if (viewer != null && viewer.token == token && !stream.source.revealed()
-                        && stream.world == player.getServerWorld() && stream.source.closingAge() < 0
+                        && stream.source.getWorld() == player.getServerWorld() && stream.source.closingAge() < 0
+                        && nearbyEntrance(player, stream.source) == stream.source
                         && Arrays.stream(viewer.sent).allMatch(version -> version > 0)) {
                     stream.source.reveal(stream.world);
                 }
@@ -218,7 +255,7 @@ public final class PortalViewStream {
         }
     }
 
-    private static void watch(ServerPlayerEntity player, UUID id, int token, boolean watching) {
+    private static void watch(ServerPlayerEntity player, UUID id, UUID partner, int token, boolean watching) {
         PortalViewStream stream = STREAMS.get(id);
         Viewer viewer = stream == null ? null : stream.viewers.get(player);
         if (!watching) {
@@ -228,7 +265,13 @@ public final class PortalViewStream {
             return;
         }
         ServerWorld world = player.getServerWorld();
-        if (!(world.getEntity(id) instanceof PendantPortalEntity portal) || portal.closingAge() >= 0
+        Entity requested = world.getEntity(id);
+        if (requested == null && world.getEntity(partner) instanceof PendantPortalEntity local
+                && id.equals(local.partner()) && local.exitWorld() != null) {
+            requested = local.exitWorld().getEntity(id);
+        }
+        if (!(requested instanceof PendantPortalEntity portal) || portal.closingAge() >= 0
+                || !partner.equals(portal.partner()) || !ServerPlayNetworking.canSend(player, ENVIRONMENT)
                 || !ServerPlayNetworking.canSend(player, COLUMN)) {
             return;
         }
@@ -244,11 +287,11 @@ public final class PortalViewStream {
             return;
         }
         if (stream == null) {
-            UUID partner = portal.partnerId(world);
-            if (partner == null || portal.exit() == null) {
+            ServerWorld target = portal.exitWorld();
+            if (target == null || !partner.equals(portal.partnerId(world)) || portal.exit() == null) {
                 return;
             }
-            stream = new PortalViewStream(world, portal, partner);
+            stream = new PortalViewStream(target, portal, partner);
             STREAMS.put(id, stream);
         }
         if (viewer == null || viewer.token != token) {
@@ -259,13 +302,14 @@ public final class PortalViewStream {
     }
 
     private static PendantPortalEntity nearbyEntrance(ServerPlayerEntity player, PendantPortalEntity portal) {
-        if (player.getWorld() != portal.getWorld() || !player.isAlive() || player.isDisconnected()) {
+        if (!player.isAlive() || player.isDisconnected()) {
             return null;
         }
-        if (player.squaredDistanceTo(portal) <= VIEW_DISTANCE * VIEW_DISTANCE) {
+        if (player.getWorld() == portal.getWorld() && player.squaredDistanceTo(portal) <= VIEW_DISTANCE * VIEW_DISTANCE) {
             return portal;
         }
-        if (portal.partner() != null && player.getServerWorld().getEntity(portal.partner()) instanceof PendantPortalEntity other
+        if (portal.exitWorld() == player.getServerWorld() && portal.partner() != null
+                && player.getServerWorld().getEntity(portal.partner()) instanceof PendantPortalEntity other
                 && portal.getUuid().equals(other.partner()) && other.closingAge() < 0
                 && player.squaredDistanceTo(other) <= PREPARE_RETURN_DISTANCE * PREPARE_RETURN_DISTANCE) {
             return other;
@@ -325,7 +369,15 @@ public final class PortalViewStream {
             }
         }
         viewers.forEach((player, viewer) -> {
-            send(player, viewer, other);
+            if (now >= viewer.nextEnvironment) {
+                PacketByteBuf buf = PacketByteBufs.create();
+                buf.writeUuid(source.getUuid());
+                buf.writeInt(viewer.token);
+                Environment.write(buf, world, source, other);
+                ServerPlayNetworking.send(player, ENVIRONMENT, buf);
+                viewer.nextEnvironment = now + 20;
+            }
+            send(player, viewer);
             if (viewer.started) {
                 viewer.entities.send(player, source.getUuid(), viewer.token, other);
             }
@@ -463,7 +515,7 @@ public final class PortalViewStream {
         }
     }
 
-    private void send(ServerPlayerEntity player, Viewer viewer, PendantPortalEntity other) {
+    private void send(ServerPlayerEntity player, Viewer viewer) {
         int sent = 0;
         int bytes = 0;
         for (int i : COLUMN_ORDER) {
@@ -473,12 +525,6 @@ public final class PortalViewStream {
             PacketByteBuf buf = PacketByteBufs.create();
             buf.writeUuid(source.getUuid());
             buf.writeInt(viewer.token);
-            buf.writeBlockPos(source.exit());
-            buf.writeBlockPos(other.exit());
-            buf.writeDouble(other.getX());
-            buf.writeDouble(other.getY());
-            buf.writeDouble(other.getZ());
-            buf.writeFloat(other.facing());
             buf.writeByte(i);
             buf.writeByteArray(data[i]);
             ServerPlayNetworking.send(player, COLUMN, buf);
@@ -514,6 +560,7 @@ public final class PortalViewStream {
         private final PortalEntityStream entities = new PortalEntityStream();
         private boolean started;
         private int expires;
+        private int nextEnvironment;
 
         private Viewer(int token) {
             this.token = token;

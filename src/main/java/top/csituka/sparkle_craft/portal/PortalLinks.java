@@ -3,16 +3,16 @@ package top.csituka.sparkle_craft.portal;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.nbt.NbtElement;
 import net.minecraft.nbt.NbtList;
-import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.world.PersistentState;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 final class PortalLinks extends PersistentState {
-    record Link(UUID owner, UUID destination, boolean revealed) {}
+    record Link(UUID destination, boolean revealed) {}
 
     private final Map<UUID, Link> links = new HashMap<>();
 
@@ -25,8 +25,8 @@ final class PortalLinks extends PersistentState {
         return links.get(id);
     }
 
-    void connect(UUID id, UUID owner, UUID destination) {
-        links.put(id, new Link(owner, destination, false));
+    void connect(UUID id, UUID destination) {
+        links.put(id, new Link(destination, false));
         markDirty();
     }
 
@@ -35,36 +35,27 @@ final class PortalLinks extends PersistentState {
         if (link == null || link.revealed()) {
             return;
         }
-        links.put(id, new Link(link.owner(), link.destination(), true));
+        links.put(id, new Link(link.destination(), true));
         markDirty();
-        if (world.getEntity(id) instanceof PendantPortalEntity origin) {
-            origin.hideMask();
-        }
-        if (world.getEntity(link.destination()) instanceof PendantPortalEntity destination) {
-            destination.hideMask();
+        forEachEnd(world, id, link, PendantPortalEntity::hideMask);
+    }
+
+    void recall(ServerWorld world, UUID id) {
+        Link link = links.remove(id);
+        if (link != null) {
+            markDirty();
+            forEachEnd(world, id, link, PendantPortalEntity::beginClosing);
         }
     }
 
-    boolean recall(ServerPlayerEntity player, UUID id) {
-        Link link = links.get(id);
-        if (link == null) {
-            return true;
-        }
-        if (!link.owner().equals(player.getUuid())) {
-            return false;
-        }
-        links.remove(id);
-        markDirty();
-        for (ServerWorld world : player.getServerWorld().getServer().getWorlds()) {
-            close(world, id);
-            close(world, link.destination());
-        }
-        return true;
-    }
-
-    private static void close(ServerWorld world, UUID id) {
-        if (world.getEntity(id) instanceof PendantPortalEntity portal) {
-            portal.beginClosing();
+    private static void forEachEnd(ServerWorld world, UUID id, Link link, Consumer<PendantPortalEntity> action) {
+        for (ServerWorld dimension : world.getServer().getWorlds()) {
+            if (dimension.getEntity(id) instanceof PendantPortalEntity origin) {
+                action.accept(origin);
+            }
+            if (dimension.getEntity(link.destination()) instanceof PendantPortalEntity destination) {
+                action.accept(destination);
+            }
         }
     }
 
@@ -72,7 +63,7 @@ final class PortalLinks extends PersistentState {
         PortalLinks state = new PortalLinks();
         for (NbtElement element : nbt.getList("Links", NbtElement.COMPOUND_TYPE)) {
             NbtCompound entry = (NbtCompound) element;
-            state.links.put(entry.getUuid("Origin"), new Link(entry.getUuid("Owner"), entry.getUuid("Destination"),
+            state.links.put(entry.getUuid("Origin"), new Link(entry.getUuid("Destination"),
                     entry.getBoolean("Revealed")));
         }
         return state;
@@ -84,7 +75,6 @@ final class PortalLinks extends PersistentState {
         links.forEach((id, link) -> {
             NbtCompound entry = new NbtCompound();
             entry.putUuid("Origin", id);
-            entry.putUuid("Owner", link.owner());
             entry.putUuid("Destination", link.destination());
             entry.putBoolean("Revealed", link.revealed());
             list.add(entry);

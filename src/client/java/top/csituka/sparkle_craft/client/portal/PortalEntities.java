@@ -26,6 +26,7 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.math.Vec3d;
 import top.csituka.sparkle_craft.portal.PortalEntityStream.Change;
 import top.csituka.sparkle_craft.portal.PortalEntityStream.Motion;
+import top.csituka.sparkle_craft.portal.PortalViewStream;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 import java.util.HashMap;
@@ -43,10 +44,16 @@ final class PortalEntities {
         return actor == null ? null : actor.entity;
     }
 
-    void receive(MinecraftClient client, PortalRegion region, byte[] bytes) {
+    PortalRegion initialize(MinecraftClient client, PortalViewStream.Environment environment) {
         if (world == null) {
-            world = new PortalClientWorld(client, region, this::find);
+            world = new PortalClientWorld(client, environment, this::find);
+        } else {
+            world.synchronize(environment);
         }
+        return world.region;
+    }
+
+    void receive(MinecraftClient client, byte[] bytes) {
         PacketByteBuf buf = new PacketByteBuf(Unpooled.wrappedBuffer(bytes));
         try {
             Set<Integer> visible = new HashSet<>();
@@ -160,14 +167,16 @@ final class PortalEntities {
         var live = MinecraftClient.getInstance().world;
         for (Actor actor : actors.values()) {
             Entity entity = actor.entity;
-            Entity local = live.getEntityById(entity.getId());
+            Entity local = live.getRegistryKey() == world.getRegistryKey() ? live.getEntityById(entity.getId()) : null;
             draw.accept(local != null && local.getUuid().equals(entity.getUuid()) ? local : entity, entity);
         }
     }
 
     void clear() {
         actors.clear();
-        world = null;
+        if (world != null) {
+            world.dust.clear();
+        }
     }
 
     private static final class Actor {

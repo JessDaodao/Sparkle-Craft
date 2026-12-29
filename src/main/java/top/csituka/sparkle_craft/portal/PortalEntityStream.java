@@ -101,7 +101,7 @@ public final class PortalEntityStream {
             return;
         }
         Vec3d center = destination.getPos();
-        var entities = viewer.getServerWorld().getOtherEntities(viewer, new Box(center, center).expand(RADIUS),
+        var entities = destination.getWorld().getOtherEntities(viewer, new Box(center, center).expand(RADIUS),
                 entity -> !(entity instanceof PendantPortalEntity || entity instanceof EnderDragonPart || entity instanceof MarkerEntity)
                         && !entity.isRemoved() && !entity.isSpectator() && entity.squaredDistanceTo(center) <= RADIUS * RADIUS
                         && entity.canBeSpectated(viewer) && !entity.isInvisibleTo(viewer));

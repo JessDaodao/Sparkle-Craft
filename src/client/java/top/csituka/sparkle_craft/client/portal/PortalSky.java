@@ -4,23 +4,31 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gl.ShaderProgram;
 import net.minecraft.client.option.CloudRenderMode;
 import net.minecraft.client.render.DimensionEffects;
+import net.minecraft.client.texture.NativeImageBackedTexture;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.LightType;
 import org.joml.Vector3f;
+import top.csituka.sparkle_craft.portal.PortalViewStream;
 
-final class PortalSky {
+final class PortalSky implements AutoCloseable {
     private static final Identifier SUN = new Identifier("textures/environment/sun.png");
     private static final Identifier MOON = new Identifier("textures/environment/moon_phases.png");
     private static final Identifier CLOUDS = new Identifier("textures/environment/clouds.png");
     private static final Identifier END = new Identifier("textures/environment/end_sky.png");
+    private static final int SIZE = PortalViewStream.SIDE * 16;
+    private final short[][] heights = new short[PortalViewStream.COLUMN_COUNT][];
+    private NativeImageBackedTexture surface;
+    private final Vector3f caveFog = new Vector3f();
 
-    static Vector3f configure(ShaderProgram shader, PortalRegion region, PortalCamera camera, float delta) {
+    Vector3f configure(ShaderProgram shader, PortalRegion region, PortalCamera camera, float delta, boolean terrainReady) {
         var client = MinecraftClient.getInstance();
         var world = region.world;
         var dimension = world.getDimensionEffects();
-        var biome = region.biome(BlockPos.ofFloored(region.center));
+        BlockPos center = BlockPos.ofFloored(region.center);
+        var biome = region.biome(center);
         float angle = world.getSkyAngle(delta);
         float radians = angle * MathHelper.TAU;
         float sun = MathHelper.clamp(MathHelper.cos(radians) * 2 + 0.5f, 0, 1);
@@ -42,7 +50,23 @@ final class PortalSky {
         shader.addSampler("Sun", textures.getTexture(SUN));
         shader.addSampler("Moon", textures.getTexture(MOON));
         shader.addSampler("Clouds", textures.getTexture(CLOUDS));
-        shader.addSampler("EndSky", textures.getTexture(END));
+        var endSky = textures.getTexture(END);
+        shader.addSampler("EndSky", endSky);
+        boolean hasSky = dimension.getSkyType() == DimensionEffects.SkyType.NORMAL && world.getDimension().hasSkyLight();
+        float skyLight = hasSky ? region.getLightLevel(LightType.SKY, center) / 15f : 1f;
+        caveFog.set(fog);
+        if (hasSky) {
+            caveFog.mul(0.025f).add(0.008f, 0.008f, 0.012f);
+        }
+        if (hasSky && terrainReady) {
+            updateSurface(region, center.getY());
+        }
+        shader.addSampler("Surface", surface == null ? endSky : surface);
+        shader.getUniform("CaveFog").set(caveFog);
+        shader.getUniform("Boundary").set((float) (region.center.x - region.minX * 16),
+                (float) (region.center.y - center.getY()), (float) (region.center.z - region.minZ * 16),
+                surface == null ? 0f : PortalTerrain.RANGE);
+        shader.getUniform("SkyLight").set(skyLight);
         shader.getUniform("InverseViewProjection").set(camera.inverse);
         shader.getUniform("Eye").set(camera.eye);
         shader.getUniform("SkyType").set(switch (dimension.getSkyType()) {
@@ -67,6 +91,42 @@ final class PortalSky {
                 (float) ((region.center.z + camera.eye.z + 3.96) % 3072));
         shader.getUniform("CloudColor").set(world.getCloudsColor(delta).toVector3f());
         return fog;
+    }
+
+    Vector3f caveFog() {
+        return caveFog;
+    }
+
+    private void updateSurface(PortalRegion region, int baseY) {
+        if (surface == null) {
+            surface = new NativeImageBackedTexture(SIZE, SIZE, true);
+        }
+        boolean changed = false;
+        for (int i = 0; i < heights.length; i++) {
+            var column = region.columns[i];
+            if (column == null || heights[i] == column.top()) {
+                continue;
+            }
+            heights[i] = column.top();
+            int x = i % PortalViewStream.SIDE * 16;
+            int z = i / PortalViewStream.SIDE * 16;
+            for (int j = 0; j < heights[i].length; j++) {
+                int height = MathHelper.clamp(heights[i][j] - baseY + 128, 0, 255);
+                surface.getImage().setColor(x + (j & 15), z + (j >> 4), 0xFF000000 | height);
+            }
+            changed = true;
+        }
+        if (changed) {
+            surface.upload();
+        }
+    }
+
+    @Override
+    public void close() {
+        if (surface != null) {
+            surface.close();
+            surface = null;
+        }
     }
 
     private static void desaturate(Vector3f color, float strength, float scale) {

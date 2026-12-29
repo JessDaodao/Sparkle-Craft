@@ -13,6 +13,7 @@
     { "name": "Through", "type": "float", "count": 3, "values": [0, 0, 0] },
     { "name": "Layer", "type": "int", "count": 1, "values": [0] },
     { "name": "Horizon", "type": "float", "count": 3, "values": [0, 0, 0] },
+    { "name": "CaveFog", "type": "float", "count": 3, "values": [0, 0, 0] },
     { "name": "Range", "type": "float", "count": 1, "values": [0] }
   ]
 }

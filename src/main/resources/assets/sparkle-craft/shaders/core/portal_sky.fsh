@@ -4,9 +4,14 @@ uniform sampler2D Sun;
 uniform sampler2D Moon;
 uniform sampler2D Clouds;
 uniform sampler2D EndSky;
+uniform sampler2D Surface;
 uniform int SkyType;
+uniform vec3 Eye;
 uniform vec3 SkyColor;
 uniform vec3 Horizon;
+uniform vec3 CaveFog;
+uniform vec4 Boundary;
+uniform float SkyLight;
 uniform vec4 Celestial;
 uniform vec4 Sunset;
 uniform vec3 CloudOffset;
@@ -48,6 +53,18 @@ vec3 lights(vec3 d) {
     return light * Celestial.w;
 }
 
+float skyVisibility(vec3 d) {
+    if (Boundary.w <= 0.0) return smoothstep(0.0, 1.0, SkyLight);
+    float projection = dot(Eye, d);
+    float distanceToEdge = sqrt(max(0.0, projection * projection + Boundary.w * Boundary.w - dot(Eye, Eye))) - projection;
+    vec3 edge = Boundary.xyz + Eye + d * distanceToEdge;
+    ivec2 cell = clamp(ivec2(floor(edge.xz)), ivec2(0), textureSize(Surface, 0) - 1);
+    vec4 sampleHeight = texelFetch(Surface, cell, 0);
+    if (sampleHeight.a == 0.0) return smoothstep(0.0, 1.0, SkyLight);
+    float ground = round(sampleHeight.r * 255.0) - 128.0;
+    return smoothstep(ground, ground + 1.0, edge.y);
+}
+
 void main() {
     vec3 d = normalize(ray);
     if (SkyType == 1) {
@@ -59,6 +76,11 @@ void main() {
         return;
     }
 
+    float visibility = skyVisibility(d);
+    if (visibility <= 0.0) {
+        fragColor = vec4(CaveFog, 1.0);
+        return;
+    }
     vec3 color = mix(Horizon, SkyColor, smoothstep(0.0, 0.30, d.y));
     float glow = max(0.0, d.x * sign(Celestial.x)) * (1.0 - smoothstep(0.0, 0.65, abs(d.y)));
     color = mix(color, Sunset.rgb, glow * Sunset.a * Celestial.w);
@@ -69,5 +91,5 @@ void main() {
         float cover = texture(Clouds, fract(uv)).a * (1.0 - smoothstep(360.0, 640.0, distanceToClouds));
         color = mix(color, CloudColor, cover * 0.78);
     }
-    fragColor = vec4(color, 1.0);
+    fragColor = vec4(mix(CaveFog, color, visibility), 1.0);
 }

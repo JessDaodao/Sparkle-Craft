@@ -23,6 +23,7 @@ import net.minecraft.client.render.WorldRenderer;
 import net.minecraft.client.render.entity.EntityRenderer;
 import net.minecraft.client.render.model.ModelLoader;
 import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.Entity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
@@ -77,9 +78,11 @@ final class PortalObjects {
             RenderSystem.setInverseViewRotationMatrix(new Matrix3f(camera.rotation).transpose());
             RenderSystem.setShaderFogStart(camera.eye.length() + PortalTerrain.RANGE * 0.68f);
             RenderSystem.setShaderFogEnd(camera.eye.length() + PortalTerrain.RANGE);
-            RenderSystem.setShaderFogColor(fog.x, fog.y, fog.z);
-            light(region, new Matrix4f(camera.rotation));
-            entities.configure(view.entities.world == null ? region.world : view.entities.world, remote, null);
+            Vector3f caveFog = view.sky.caveFog();
+            int centerLight = WorldRenderer.getLightmapCoordinates(region, BlockPos.ofFloored(region.center));
+            setFog(fog, caveFog, centerLight);
+            light(region.world, new Matrix4f(camera.rotation));
+            entities.configure(region.world, remote, null);
             blocks.configure(region.world, remote, null);
             if (passage != null) {
                 MatrixStack frame = pose(camera, Vec3d.ZERO);
@@ -107,8 +110,9 @@ final class PortalObjects {
                                     provider = layer -> layer.hasCrumbling()
                                             ? VertexConsumers.union(overlay, BUFFERS.getBuffer(layer)) : BUFFERS.getBuffer(layer);
                                 }
-                                renderer.render(block, delta, matrices, provider,
-                                        WorldRenderer.getLightmapCoordinates(region, block.getPos()), OverlayTexture.DEFAULT_UV);
+                                int light = WorldRenderer.getLightmapCoordinates(region, block.getPos());
+                                setFog(fog, caveFog, light);
+                                renderer.render(block, delta, matrices, provider, light, OverlayTexture.DEFAULT_UV);
                                 BUFFERS.draw(target);
                             } catch (RuntimeException e) {
                                 skip(block.getType(), e);
@@ -135,6 +139,7 @@ final class PortalObjects {
                         matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-passage.turn));
                     }
                     int light = local ? playerLight(region, passage, entity, delta) : entityLight(renderer, entity, preview, delta);
+                    setFog(fog, caveFog, light);
                     entities.render(entity, 0, 0, 0, yaw, delta, matrices, BUFFERS, light);
                     BUFFERS.draw(target);
                 } catch (RuntimeException e) {
@@ -145,6 +150,7 @@ final class PortalObjects {
             if (passage != null && context.camera().isThirdPerson()) {
                 drawActor.accept(client.player, client.player);
             }
+            setFog(fog, caveFog, centerLight);
             drawBreaking(client, region, stages, camera, target);
             if (view.entities.world != null && !view.entities.world.dust.isEmpty()) {
                 model.multiplyPositionMatrix(new Matrix4f(camera.view).translate(camera.eye));
@@ -160,10 +166,10 @@ final class PortalObjects {
                 DUST.end().release();
             }
             BUFFERS.reset();
-            blocks.configure(region.world, oldBlockCamera, oldHit);
-            entities.configure(region.world, oldCamera, oldTarget);
+            blocks.configure(client.world, oldBlockCamera, oldHit);
+            entities.configure(client.world, oldCamera, oldTarget);
             entities.setRotation(oldRotation);
-            light(region, context.matrixStack().peek().getPositionMatrix());
+            light(client.world, context.matrixStack().peek().getPositionMatrix());
             RenderSystem.setShaderFogStart(start);
             RenderSystem.setShaderFogEnd(end);
             RenderSystem.setShaderFogColor(color[0], color[1], color[2], color[3]);
@@ -173,6 +179,13 @@ final class PortalObjects {
             RenderSystem.applyModelViewMatrix();
             target.beginWrite(true);
         }
+    }
+
+    private static void setFog(Vector3f horizon, Vector3f cave, int light) {
+        float sky = LightmapTextureManager.getSkyLightCoordinates(light) / 15f;
+        float exposure = sky * sky * (3 - 2 * sky);
+        RenderSystem.setShaderFogColor(MathHelper.lerp(exposure, cave.x, horizon.x),
+                MathHelper.lerp(exposure, cave.y, horizon.y), MathHelper.lerp(exposure, cave.z, horizon.z));
     }
 
     private static int entityLight(EntityRenderer<Entity> renderer, Entity entity, Entity preview, float delta) {
@@ -216,8 +229,8 @@ final class PortalObjects {
         sparkle_craft.LOGGER.warn("Skipping unsupported portal renderer for {}", type, error);
     }
 
-    private static void light(PortalRegion region, Matrix4f view) {
-        if (region.world.getDimensionEffects().isDarkened()) {
+    private static void light(ClientWorld world, Matrix4f view) {
+        if (world.getDimensionEffects().isDarkened()) {
             DiffuseLighting.enableForLevel(view);
         } else {
             DiffuseLighting.disableForLevel(view);
