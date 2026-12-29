@@ -5,7 +5,6 @@ import net.fabricmc.fabric.api.client.rendering.v1.CoreShaderRegistrationCallbac
 import net.minecraft.client.gl.ShaderProgram;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.render.BufferRenderer;
-import net.minecraft.client.render.GameRenderer;
 import net.minecraft.client.render.Tessellator;
 import net.minecraft.client.render.VertexFormat;
 import net.minecraft.client.render.VertexFormats;
@@ -13,7 +12,6 @@ import net.minecraft.util.Identifier;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 public final class PendantBackground {
-    private static final Identifier NEBULA = new Identifier(sparkle_craft.MOD_ID, "textures/gui/pendant_nebula.png");
     private static ShaderProgram fluid;
 
     private PendantBackground() {}
@@ -24,22 +22,19 @@ public final class PendantBackground {
     }
 
     public static void draw(DrawContext context, long elapsed, float fade) {
+        if (fluid == null) {
+            return;
+        }
         int width = context.getScaledWindowWidth();
         int height = context.getScaledWindowHeight();
         var matrix = context.getMatrices().peek().getPositionMatrix();
         context.setShaderColor(1, 1, 1, fade);
         ShaderProgram previousShader = RenderSystem.getShader();
-        int previousTexture = RenderSystem.getShaderTexture(0);
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
         try {
-            RenderSystem.setShaderTexture(0, NEBULA);
-            if (fluid == null) {
-                RenderSystem.setShader(GameRenderer::getPositionTexProgram);
-            } else {
-                fluid.getUniform("Seconds").set(elapsed / 1000f);
-                RenderSystem.setShader(() -> fluid);
-            }
+            fluid.getUniform("Seconds").set(elapsed / 1000f);
+            RenderSystem.setShader(() -> fluid);
             var buffer = Tessellator.getInstance().getBuffer();
             buffer.begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_TEXTURE);
             buffer.vertex(matrix, 0, 0, 0).texture(0, 0).next();
@@ -49,7 +44,6 @@ public final class PendantBackground {
             BufferRenderer.drawWithGlobalProgram(buffer.end());
         } finally {
             RenderSystem.setShader(() -> previousShader);
-            RenderSystem.setShaderTexture(0, previousTexture);
             context.setShaderColor(1, 1, 1, 1);
             RenderSystem.disableBlend();
         }

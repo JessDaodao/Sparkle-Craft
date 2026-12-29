@@ -1,6 +1,5 @@
 #version 150
 
-uniform sampler2D Sampler0;
 uniform vec4 ColorModulator;
 uniform vec2 ScreenSize;
 uniform float Seconds;
@@ -28,8 +27,6 @@ void main() {
     vec2 centered = texCoord0 * 2.0 - 1.0;
     vec2 p = centered * ScreenSize / max(ScreenSize.y, 1.0);
     float margin = smoothstep(0.42, 1.05, length(centered * centered));
-    vec3 nebula = texture(Sampler0, texCoord0).rgb;
-    vec3 color = vec3(0.025, 0.02, 0.08) + nebula * mix(0.22, 0.48, margin);
-    color += fluid(p * 1.9, Seconds * 0.24) * mix(0.26, 0.87, margin);
-    fragColor = vec4(color, mix(0.93, 0.82, margin)) * ColorModulator;
+    vec3 color = vec3(0.03, 0.024, 0.09) + fluid(p * 1.9, Seconds * 0.24) * mix(0.32, 0.9, margin);
+    fragColor = vec4(color, 1.0) * ColorModulator;
 }
