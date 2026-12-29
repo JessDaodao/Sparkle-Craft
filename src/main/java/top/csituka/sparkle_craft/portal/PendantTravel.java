@@ -15,6 +15,7 @@ import net.minecraft.registry.Registry;
 import net.minecraft.registry.RegistryKeys;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
+import net.minecraft.sound.SoundEvent;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
@@ -33,6 +34,7 @@ public final class PendantTravel {
     public static final Identifier SELECT = new Identifier(sparkle_craft.MOD_ID, "pendant_select");
     public static final Identifier RESULT = new Identifier(sparkle_craft.MOD_ID, "pendant_result");
     public static final Identifier FINISH = new Identifier(sparkle_craft.MOD_ID, "pendant_finish");
+    static final SoundEvent PORTAL_OPEN = SoundEvent.of(new Identifier(sparkle_craft.MOD_ID, "entity.pendant_portal.open"));
     private static final Identifier PORTAL_ID = new Identifier(sparkle_craft.MOD_ID, "pendant_portal");
     public static final EntityType<PendantPortalEntity> PORTAL = EntityType.Builder
             .create(PendantPortalEntity::new, SpawnGroup.MISC)
@@ -52,6 +54,7 @@ public final class PendantTravel {
 
     public static void register() {
         Registry.register(Registries.ENTITY_TYPE, PORTAL_ID, PORTAL);
+        Registry.register(Registries.SOUND_EVENT, PORTAL_OPEN.getId(), PORTAL_OPEN);
         PortalViewStream.register();
         ServerPlayNetworking.registerGlobalReceiver(SELECT, (server, player, handler, buf, sender) -> {
             int token = buf.readInt();

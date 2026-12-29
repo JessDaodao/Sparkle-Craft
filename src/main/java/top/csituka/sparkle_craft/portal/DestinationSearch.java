@@ -31,13 +31,13 @@ import java.util.stream.StreamSupport;
 final class DestinationSearch {
     record Landing(BlockPos feet, Direction towardPortal) {
         boolean hasPassage(ServerWorld world) {
-            return safe(world, feet.offset(towardPortal)) && safe(world, feet.offset(towardPortal, 2))
-                    && safe(world, feet.offset(towardPortal, 3));
+            BlockPos tip = portalTip();
+            return safe(world, feet.offset(towardPortal)) && safe(world, tip)
+                    && safe(world, feet.offset(towardPortal, 3)) && portalAnchor(world, tip);
         }
 
-        BlockPos portalTip(ServerWorld world) {
-            BlockPos tip = feet.offset(towardPortal, 2);
-            return world.getBlockState(tip.down()).isOf(Blocks.WATER) ? tip.down() : tip;
+        BlockPos portalTip() {
+            return feet.offset(towardPortal, 2);
         }
     }
 
@@ -243,22 +243,66 @@ final class DestinationSearch {
     }
 
     private boolean fitsTriangle(Landing landing) {
-        BlockPos tip = landing.portalTip(world);
-        Direction side = landing.towardPortal().rotateYClockwise();
-        for (int y = 1; y < PendantPortalEntity.HEIGHT; y++) {
-            int radius = Math.round(Math.min(y + 1, PendantPortalEntity.HEIGHT)
-                    * PendantPortalEntity.WIDTH / (2 * PendantPortalEntity.HEIGHT));
-            for (int x = -radius; x <= radius; x++) {
-                BlockPos pos = tip.up(y).offset(side, x);
-                if (!loading.equals(new ChunkPos(pos)) || !clear(world, pos)) {
-                    return false;
+        BlockPos tip = landing.portalTip();
+        return loading.equals(new ChunkPos(tip)) && portalAnchor(world, tip)
+                && portalFits(world, Vec3d.ofBottomCenter(tip), landing.towardPortal().asRotation(), loading);
+    }
+
+    static boolean portalFits(ServerWorld world, Vec3d tip, float yaw, ChunkPos only) {
+        double halfWidth = PendantPortalEntity.WIDTH / 2.0;
+        double height = PendantPortalEntity.HEIGHT;
+        double angle = Math.toRadians(yaw);
+        double cos = Math.cos(angle);
+        double sin = Math.sin(angle);
+        double spread = (Math.abs(cos) + Math.abs(sin)) * 0.5;
+        double margin = halfWidth + 1.5;
+        int minX = MathHelper.floor(tip.x - margin);
+        int maxX = MathHelper.floor(tip.x + margin);
+        int minZ = MathHelper.floor(tip.z - margin);
+        int maxZ = MathHelper.floor(tip.z + margin);
+        int minY = MathHelper.floor(tip.y);
+        int maxY = MathHelper.floor(tip.y + height - 1e-6);
+        for (int y = minY; y <= maxY; y++) {
+            double top = Math.min(y + 1 - tip.y, height);
+            if (top <= 0) {
+                continue;
+            }
+            double reach = top * halfWidth / height;
+            for (int x = minX; x <= maxX; x++) {
+                double dx = x + 0.5 - tip.x;
+                for (int z = minZ; z <= maxZ; z++) {
+                    double dz = z + 0.5 - tip.z;
+                    double side = dx * cos + dz * sin;
+                    double depth = -dx * sin + dz * cos;
+                    if (Math.abs(depth) >= spread || Math.abs(side) >= reach + spread) {
+                        continue;
+                    }
+                    BlockPos pos = new BlockPos(x, y, z);
+                    if (only != null && !only.equals(new ChunkPos(pos))) {
+                        return false;
+                    }
+                    if (!clear(world, pos)) {
+                        return false;
+                    }
                 }
             }
         }
         return true;
     }
 
-    private static boolean clear(ServerWorld world, BlockPos pos) {
+    static boolean portalAnchor(ServerWorld world, BlockPos tip) {
+        return clear(world, tip) && solidFloor(world, tip.down());
+    }
+
+    static boolean solidFloor(ServerWorld world, BlockPos floor) {
+        BlockState ground = world.getBlockState(floor);
+        return ground.isSideSolidFullSquare(world, floor, Direction.UP)
+                && ground.getFluidState().isEmpty() && !ground.isOf(Blocks.MAGMA_BLOCK)
+                && !ground.isOf(Blocks.POWDER_SNOW) && !ground.isOf(Blocks.CACTUS)
+                && !ground.isOf(Blocks.CAMPFIRE) && !ground.isOf(Blocks.SOUL_CAMPFIRE);
+    }
+
+    static boolean clear(ServerWorld world, BlockPos pos) {
         BlockState state = world.getBlockState(pos);
         return state.isAir() || state.isOf(Blocks.GRASS) || state.isOf(Blocks.TALL_GRASS)
                 || state.isOf(Blocks.SNOW) && state.getCollisionShape(world, pos).isEmpty();
@@ -283,11 +327,7 @@ final class DestinationSearch {
         }
         BlockPos floor = feet.down();
         BlockState ground = world.getBlockState(floor);
-        return ground.isOf(Blocks.WATER) || ground.isOf(Blocks.SOUL_SAND)
-                || (ground.isSideSolidFullSquare(world, floor, Direction.UP)
-                && ground.getFluidState().isEmpty() && !ground.isOf(Blocks.MAGMA_BLOCK)
-                && !ground.isOf(Blocks.POWDER_SNOW) && !ground.isOf(Blocks.CACTUS)
-                && !ground.isOf(Blocks.CAMPFIRE) && !ground.isOf(Blocks.SOUL_CAMPFIRE));
+        return ground.isOf(Blocks.WATER) || ground.isOf(Blocks.SOUL_SAND) || solidFloor(world, floor);
     }
 
     void release() {

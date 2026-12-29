@@ -4,7 +4,8 @@
   "package": "top.csituka.sparkle_craft.client.mixin",
   "compatibilityLevel": "JAVA_17",
   "client": [
-    "PortalPositionMixin"
+    "PortalPositionMixin",
+    "PortalEntityLightInvoker"
   ],
   "injectors": {
     "defaultRequire": 1

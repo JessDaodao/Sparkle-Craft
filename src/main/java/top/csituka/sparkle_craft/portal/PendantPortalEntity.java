@@ -18,6 +18,7 @@ import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.ChunkPos;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
@@ -66,20 +67,16 @@ public final class PendantPortalEntity extends Entity {
     static boolean launch(ServerPlayerEntity player, Hand hand, DestinationSearch.Landing landing) {
         ServerWorld world = player.getServerWorld();
         Vec3d forward = Vec3d.fromPolar(0, player.getYaw());
-        Vec3d tip = tipFor(player);
-        Vec3d center = tip.add(0, HEIGHT / 2, 0);
         BlockPos home = findHome(world, player.getPos(), forward);
-        var ray = new RaycastContext(player.getEyePos(), center, RaycastContext.ShapeType.COLLIDER,
-                RaycastContext.FluidHandling.NONE, player);
-        if (home == null || world.raycast(ray).getType() != HitResult.Type.MISS
-                || !world.getWorldBorder().contains(center.x, center.z)
-                || !world.isSpaceEmpty(player, Box.of(tip.add(0, 0.95, 0), 0.85, 1.86, 0.85))) {
+        BlockPos spot = findOriginTip(world, player);
+        if (home == null || spot == null) {
             return false;
         }
+        Vec3d tip = Vec3d.ofBottomCenter(spot);
 
         float returnYaw = landing.towardPortal().asRotation();
         PendantPortalEntity portal = new PendantPortalEntity(world, tip, player.getYaw(), landing.feet(), returnYaw);
-        PendantPortalEntity other = new PendantPortalEntity(world, Vec3d.ofBottomCenter(landing.portalTip(world)),
+        PendantPortalEntity other = new PendantPortalEntity(world, Vec3d.ofBottomCenter(landing.portalTip()),
                 returnYaw, home, player.getYaw());
         portal.linkId = other.linkId = portal.getUuid();
         portal.dataTracker.set(PARTNER, Optional.of(other.getUuid()));
@@ -109,6 +106,77 @@ public final class PendantPortalEntity extends Entity {
         this.exit = exit;
         exitYaw = otherYaw + 180;
         dataTracker.set(OPENING, world.getTime() + FLIGHT_TICKS);
+    }
+
+    private static BlockPos findOriginTip(ServerWorld world, ServerPlayerEntity player) {
+        Vec3d forward = Vec3d.fromPolar(0, player.getYaw());
+        int baseY = groundLevel(world, player);
+        BlockPos target = new BlockPos(MathHelper.floor(player.getX() + forward.x * 3.5), baseY,
+                MathHelper.floor(player.getZ() + forward.z * 3.5));
+        BlockPos best = null;
+        double bestDistance = Double.MAX_VALUE;
+        for (BlockPos pos : BlockPos.iterateOutwards(target, 2, 0, 2)) {
+            int dx = pos.getX() - target.getX();
+            int dz = pos.getZ() - target.getZ();
+            double distance = dx * dx + dz * dz;
+            if (distance >= bestDistance) {
+                continue;
+            }
+            BlockPos tip = pos.toImmutable();
+            if (!validOriginTip(world, player, tip)) {
+                continue;
+            }
+            best = tip;
+            bestDistance = distance;
+        }
+        return best;
+    }
+
+    private static boolean validOriginTip(ServerWorld world, ServerPlayerEntity player, BlockPos tip) {
+        Vec3d feet = Vec3d.ofBottomCenter(tip);
+        Vec3d center = feet.add(0, HEIGHT / 2, 0);
+        if (!world.getWorldBorder().contains(center.x, center.z)
+                || !DestinationSearch.portalAnchor(world, tip)
+                || !DestinationSearch.portalFits(world, feet, player.getYaw(), null)
+                || !world.isSpaceEmpty(player, Box.of(feet.add(0, 0.95, 0), 0.85, 1.86, 0.85))
+                || !clearPath(world, player.getPos(), tip)) {
+            return false;
+        }
+        var ray = new RaycastContext(player.getEyePos(), center, RaycastContext.ShapeType.COLLIDER,
+                RaycastContext.FluidHandling.NONE, player);
+        return world.raycast(ray).getType() == HitResult.Type.MISS;
+    }
+
+    private static int groundLevel(ServerWorld world, ServerPlayerEntity player) {
+        int x = MathHelper.floor(player.getX());
+        int z = MathHelper.floor(player.getZ());
+        int start = MathHelper.floor(player.getY());
+        for (int y = start; y >= start - 3; y--) {
+            if (DestinationSearch.portalAnchor(world, new BlockPos(x, y, z))) {
+                return y;
+            }
+        }
+        return start;
+    }
+
+    private static boolean clearPath(ServerWorld world, Vec3d from, BlockPos tip) {
+        Vec3d to = Vec3d.ofBottomCenter(tip);
+        double distance = Math.hypot(to.x - from.x, to.z - from.z);
+        int steps = Math.max(1, MathHelper.ceil(distance * 2));
+        BlockPos.Mutable pos = new BlockPos.Mutable();
+        for (int i = 1; i <= steps; i++) {
+            double t = (double) i / steps;
+            double x = i == steps ? to.x : from.x + (to.x - from.x) * t;
+            double z = i == steps ? to.z : from.z + (to.z - from.z) * t;
+            int bx = MathHelper.floor(x);
+            int bz = MathHelper.floor(z);
+            if (!DestinationSearch.clear(world, pos.set(bx, tip.getY(), bz))
+                    || !DestinationSearch.clear(world, pos.set(bx, tip.getY() + 1, bz))
+                    || !DestinationSearch.solidFloor(world, pos.set(bx, tip.getY() - 1, bz))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static BlockPos findHome(ServerWorld world, Vec3d origin, Vec3d forward) {
@@ -222,7 +290,7 @@ public final class PendantPortalEntity extends Entity {
         }
         long open = openingAge();
         if (open == 0) {
-            playSound(SoundEvents.BLOCK_BEACON_ACTIVATE, 0.8f, 1.5f);
+            playSound(PendantTravel.PORTAL_OPEN, 0.85f, 1.0f);
         }
         long now = world.getTime();
         for (ServerPlayerEntity player : world.getPlayers()) {

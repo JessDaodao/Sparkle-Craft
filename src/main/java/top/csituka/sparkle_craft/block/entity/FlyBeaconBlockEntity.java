@@ -16,15 +16,22 @@ import net.minecraft.screen.ScreenHandler;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
-import net.minecraft.util.math.Box;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.world.World;
+import software.bernie.geckolib.animatable.GeoBlockEntity;
+import software.bernie.geckolib.core.animatable.instance.AnimatableInstanceCache;
+import software.bernie.geckolib.core.animation.AnimatableManager;
+import software.bernie.geckolib.core.animation.AnimationController;
+import software.bernie.geckolib.core.animation.RawAnimation;
+import software.bernie.geckolib.util.GeckoLibUtil;
 import top.csituka.sparkle_craft.screen.FlyBeaconScreenHandler;
 
 import java.util.List;
 
-public class FlyBeaconBlockEntity extends BlockEntity implements ExtendedScreenHandlerFactory {
+public class FlyBeaconBlockEntity extends BlockEntity implements ExtendedScreenHandlerFactory, GeoBlockEntity {
 
+    private static final RawAnimation HOVER = RawAnimation.begin().thenLoop("animation.fly_beacon_crystal.hover");
     public static final int MAX_MANA = 1000;
     public static final int MANA_PER_CONSUMPTION = 1;
     public static final int MANA_CONSUMPTION_INTERVAL_TICKS = 2;
@@ -32,9 +39,11 @@ public class FlyBeaconBlockEntity extends BlockEntity implements ExtendedScreenH
     public static final int FLIGHT_BELOW = 5;
     public static final int FLIGHT_ABOVE = 50;
 
+    private final AnimatableInstanceCache cache = GeckoLibUtil.createInstanceCache(this);
     private int mana;
     private boolean enabled;
     private int consumptionTick;
+    private boolean syncedEnabled;
     private boolean syncedActive;
     private int inputPerSecond;
     private int outputPerSecond;
@@ -89,7 +98,8 @@ public class FlyBeaconBlockEntity extends BlockEntity implements ExtendedScreenH
         }
 
         boolean active = blockEntity.isActive();
-        if (active != blockEntity.syncedActive) {
+        if (blockEntity.enabled != blockEntity.syncedEnabled || active != blockEntity.syncedActive) {
+            blockEntity.syncedEnabled = blockEntity.enabled;
             blockEntity.syncedActive = active;
             world.updateListeners(pos, state, state, Block.NOTIFY_ALL);
         }
@@ -133,6 +143,20 @@ public class FlyBeaconBlockEntity extends BlockEntity implements ExtendedScreenH
     public static void clientTick(World world, BlockPos pos, BlockState state,
                                   FlyBeaconBlockEntity blockEntity) {
         FlyBeaconBarrierTracker.update(world, pos, blockEntity.isActive());
+    }
+
+    @Override
+    public void registerControllers(AnimatableManager.ControllerRegistrar controllers) {
+        controllers.add(new AnimationController<>(this, "crystal", 0, state -> state.setAndContinue(HOVER)));
+    }
+
+    @Override
+    public AnimatableInstanceCache getAnimatableInstanceCache() {
+        return cache;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
     }
 
     public boolean isActive() {

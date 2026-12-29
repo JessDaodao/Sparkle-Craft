@@ -4,7 +4,9 @@
   "package": "top.csituka.sparkle_craft.mixin",
   "compatibilityLevel": "JAVA_17",
   "mixins": [
-    "PortalChunkUpdateMixin"
+    "PortalChunkUpdateMixin",
+    "PortalBlockBreakingMixin",
+    "PortalEntityUpdateMixin"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -1,0 +1,6 @@
+{
+  "entity.pendant_portal.open": {
+    "subtitle": "subtitles.sparkle-craft.pendant_portal.open",
+    "sounds": ["sparkle-craft:pendant_portal_open"]
+  }
+}

@@ -2,6 +2,7 @@ package top.csituka.sparkle_craft.client.portal;
 
 import net.minecraft.util.math.MathHelper;
 import org.joml.FrustumIntersection;
+import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
@@ -11,6 +12,7 @@ final class PortalCamera {
     static final float HALF = PendantPortalEntity.WIDTH / 2;
     static final float THIRD = PendantPortalEntity.HEIGHT / 3;
     final Matrix4f view;
+    final Matrix3f rotation;
     final Matrix4f projection;
     final Matrix4f inverse;
     final Vector3f eye;
@@ -28,6 +30,7 @@ final class PortalCamera {
 
     private PortalCamera(Matrix4f view, Matrix4f projection, Vector3f through, Bounds bounds, int width, int height) {
         this.view = view;
+        rotation = view.normalize3x3(new Matrix3f());
         this.through = through;
         Matrix4f camera = new Matrix4f(view).invert();
         inverse = new Matrix4f(camera).mul(new Matrix4f(projection).invert());
@@ -66,15 +69,20 @@ final class PortalCamera {
             float maxX = -1;
             float minY = 1;
             float maxY = -1;
+            int behind = 0;
             for (int i = -1; i <= 1; i++) {
                 Vector4f p = matrix.transform(new Vector4f(i * HALF * size, (i == 0 ? -2 : 1) * THIRD * size, 0, 1));
                 if (p.w <= 0.001f) {
-                    return new Bounds(0, 0, width, height);
+                    behind++;
+                    continue;
                 }
                 minX = Math.min(minX, p.x / p.w);
                 maxX = Math.max(maxX, p.x / p.w);
                 minY = Math.min(minY, p.y / p.w);
                 maxY = Math.max(maxY, p.y / p.w);
+            }
+            if (behind > 0) {
+                return behind == 3 ? new Bounds(0, 0, 0, 0) : new Bounds(0, 0, width, height);
             }
             int left = MathHelper.clamp(MathHelper.floor((minX + 1) * width / 2) - 2, 0, width);
             int right = MathHelper.clamp(MathHelper.ceil((maxX + 1) * width / 2) + 2, 0, width);

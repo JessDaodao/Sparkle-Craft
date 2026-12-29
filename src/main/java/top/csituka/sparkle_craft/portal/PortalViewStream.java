@@ -8,8 +8,13 @@ import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.block.Block;
 import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.entity.Entity;
 import net.minecraft.network.PacketByteBuf;
+import net.minecraft.network.packet.Packet;
+import net.minecraft.network.packet.s2c.play.BlockBreakingProgressS2CPacket;
+import net.minecraft.network.packet.s2c.play.BlockUpdateS2CPacket;
 import net.minecraft.registry.Registries;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ChunkTicketType;
@@ -24,25 +29,39 @@ import net.minecraft.world.LightType;
 import net.minecraft.world.chunk.ChunkNibbleArray;
 import net.minecraft.world.chunk.WorldChunk;
 import net.minecraft.world.chunk.light.ChunkLightingView;
+import net.minecraft.world.chunk.light.LightingProvider;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 public final class PortalViewStream {
     public static final Identifier WATCH = new Identifier(sparkle_craft.MOD_ID, "portal_watch");
     public static final Identifier REVEAL = new Identifier(sparkle_craft.MOD_ID, "portal_reveal");
     public static final Identifier COLUMN = new Identifier(sparkle_craft.MOD_ID, "portal_column");
+    public static final Identifier BLOCKS = new Identifier(sparkle_craft.MOD_ID, "portal_blocks");
+    public static final int MAX_BLOCK_CHANGES = 2048;
+    public static final int MAX_BREAKERS = 128;
+    public static final int MAX_BREAK_EFFECTS = 32;
     public static final int RADIUS = 4;
     public static final int SIDE = 2 * RADIUS + 1;
     public static final int COLUMN_COUNT = SIDE * SIDE;
     public static final int MAX_COLUMN_BYTES = 512 * 1024;
     public static final int VIEW_DISTANCE = 48;
+    public static final int PREPARE_RETURN_DISTANCE = 16;
     public static final int MAX_VIEWS = 2;
+    private static final int[] COLUMN_ORDER = IntStream.range(0, COLUMN_COUNT).boxed()
+            .sorted(Comparator.comparingInt(i -> Math.max(Math.abs(i % SIDE - RADIUS), Math.abs(i / SIDE - RADIUS))))
+            .mapToInt(Integer::intValue).toArray();
     private static final int SEND_LIMIT = 5;
+    private static final int TICKET_RADIUS = RADIUS + 2;
     private static final ChunkTicketType<UUID> TICKET = ChunkTicketType.create("sparkle_craft_portal_view", UUID::compareTo, 140);
     private static final Map<UUID, PortalViewStream> STREAMS = new HashMap<>();
     private static final Map<UUID, Requests> REQUESTS = new HashMap<>();
@@ -55,9 +74,13 @@ public final class PortalViewStream {
     private final byte[][] data = new byte[COLUMN_COUNT][];
     private final int[] versions = new int[COLUMN_COUNT];
     private final BitSet changed = new BitSet(COLUMN_COUNT);
+    private final Set<BlockPos> blocks = new HashSet<>();
+    private final Map<Integer, BlockBreakingProgressS2CPacket> breaking = new HashMap<>();
+    private final Map<BlockPos, Integer> broken = new HashMap<>();
     private final int bottom;
     private final int top;
     private int cursor;
+    private int changedCursor;
     private int missing = COLUMN_COUNT;
     private int refreshAt;
 
@@ -115,18 +138,82 @@ public final class PortalViewStream {
         }
     }
 
-    public static void blockChanged(ServerChunkManager manager, BlockPos pos) {
-        if (!manager.getWorld().getServer().isOnThread() || STREAMS.isEmpty()) {
+    public static void entityChanged(Entity entity, Packet<?> packet) {
+        if (STREAMS.isEmpty() || !(entity.getWorld() instanceof ServerWorld world) || !world.getServer().isOnThread()) {
             return;
         }
-        int y = pos.getY() >> 4;
+        PortalEntityStream.Change change = PortalEntityStream.change(packet);
+        if (change == null) {
+            return;
+        }
         for (PortalViewStream view : STREAMS.values()) {
-            if (manager == view.world.getChunkManager() && y >= view.bottom && y < view.top) {
-                int x = (pos.getX() >> 4) - view.columns[0].x;
-                int z = (pos.getZ() >> 4) - view.columns[0].z;
-                if (x >= 0 && x < SIDE && z >= 0 && z < SIDE) {
-                    view.changed.set(z * SIDE + x);
+            if (view.world == world && view.column(entity.getBlockPos()) >= 0) {
+                for (Viewer viewer : view.viewers.values()) {
+                    viewer.entities.record(entity, change, packet);
                 }
+            }
+        }
+    }
+
+    private int column(BlockPos pos) {
+        int y = pos.getY() >> 4;
+        return y >= bottom && y < top ? column(pos.getX() >> 4, pos.getZ() >> 4) : -1;
+    }
+
+    private int column(int chunkX, int chunkZ) {
+        int x = chunkX - columns[0].x;
+        int z = chunkZ - columns[0].z;
+        return x >= 0 && x < SIDE && z >= 0 && z < SIDE ? z * SIDE + x : -1;
+    }
+
+    public static void blockChanged(ServerWorld world, BlockPos pos) {
+        if (!world.getServer().isOnThread() || STREAMS.isEmpty()) {
+            return;
+        }
+        for (PortalViewStream view : STREAMS.values()) {
+            int index = view.world == world ? view.column(pos) : -1;
+            if (index >= 0 && view.data[index] != null) {
+                view.changed.set(index);
+                if (view.blocks.size() < MAX_BLOCK_CHANGES) {
+                    view.blocks.add(pos.toImmutable());
+                }
+            }
+        }
+    }
+
+    public static void lightChanged(ServerWorld world, ChunkPos chunk, LightType type, int sectionY) {
+        if (!world.getServer().isOnThread() || STREAMS.isEmpty()) {
+            return;
+        }
+        for (PortalViewStream view : STREAMS.values()) {
+            if (view.world != world || sectionY < view.bottom || (sectionY >= view.top && type != LightType.SKY)) {
+                continue;
+            }
+            int index = view.column(chunk.x, chunk.z);
+            if (index >= 0 && view.data[index] != null) {
+                view.changed.set(index);
+            }
+        }
+    }
+
+    public static void breaking(ServerWorld world, int entityId, BlockPos pos, int stage) {
+        if (STREAMS.isEmpty() || !world.getServer().isOnThread()) {
+            return;
+        }
+        for (PortalViewStream view : STREAMS.values()) {
+            if (view.world == world && view.column(pos) >= 0 && view.breaking.size() < MAX_BREAKERS) {
+                view.breaking.put(entityId, new BlockBreakingProgressS2CPacket(entityId, pos.toImmutable(), stage));
+            }
+        }
+    }
+
+    public static void broken(ServerWorld world, BlockPos pos, int stateId) {
+        if (STREAMS.isEmpty() || !world.getServer().isOnThread()) {
+            return;
+        }
+        for (PortalViewStream view : STREAMS.values()) {
+            if (view.world == world && view.column(pos) >= 0 && view.broken.size() < MAX_BREAK_EFFECTS) {
+                view.broken.put(pos.toImmutable(), stateId);
             }
         }
     }
@@ -142,8 +229,11 @@ public final class PortalViewStream {
         }
         ServerWorld world = player.getServerWorld();
         if (!(world.getEntity(id) instanceof PendantPortalEntity portal) || portal.closingAge() >= 0
-                || !nearby(player, portal) || !PlayerLookup.tracking(portal).contains(player)
                 || !ServerPlayNetworking.canSend(player, COLUMN)) {
+            return;
+        }
+        PendantPortalEntity entrance = nearbyEntrance(player, portal);
+        if (entrance == null || !PlayerLookup.tracking(entrance).contains(player)) {
             return;
         }
         if (viewer == null && STREAMS.values().stream().filter(v -> v.viewers.containsKey(player)).count() >= MAX_VIEWS) {
@@ -168,9 +258,23 @@ public final class PortalViewStream {
         viewer.expires = now + 60;
     }
 
-    private static boolean nearby(ServerPlayerEntity player, PendantPortalEntity portal) {
-        return player.getWorld() == portal.getWorld() && player.isAlive() && !player.isDisconnected()
-                && player.squaredDistanceTo(portal) <= VIEW_DISTANCE * VIEW_DISTANCE;
+    private static PendantPortalEntity nearbyEntrance(ServerPlayerEntity player, PendantPortalEntity portal) {
+        if (player.getWorld() != portal.getWorld() || !player.isAlive() || player.isDisconnected()) {
+            return null;
+        }
+        if (player.squaredDistanceTo(portal) <= VIEW_DISTANCE * VIEW_DISTANCE) {
+            return portal;
+        }
+        if (portal.partner() != null && player.getServerWorld().getEntity(portal.partner()) instanceof PendantPortalEntity other
+                && portal.getUuid().equals(other.partner()) && other.closingAge() < 0
+                && player.squaredDistanceTo(other) <= PREPARE_RETURN_DISTANCE * PREPARE_RETURN_DISTANCE) {
+            return other;
+        }
+        return null;
+    }
+
+    public static int columnAt(int step) {
+        return COLUMN_ORDER[step];
     }
 
     private PortalViewStream(ServerWorld world, PendantPortalEntity source, UUID destination) {
@@ -187,31 +291,31 @@ public final class PortalViewStream {
     }
 
     private boolean tick(int now) {
-        viewers.entrySet().removeIf(e -> now >= e.getValue().expires || !nearby(e.getKey(), source));
+        viewers.entrySet().removeIf(e -> now >= e.getValue().expires || nearbyEntrance(e.getKey(), source) == null);
         if (viewers.isEmpty() || source.isRemoved() || !destination.equals(source.partnerId(world))) {
             return false;
         }
         var manager = world.getChunkManager();
         if (now >= refreshAt) {
-            for (ChunkPos pos : columns) {
-                manager.addTicket(TICKET, pos, 0, source.getUuid());
-            }
+            manager.addTicket(TICKET, columns[COLUMN_COUNT / 2], TICKET_RADIUS, source.getUuid());
             refreshAt = now + 60;
         }
         if (!(world.getEntity(destination) instanceof PendantPortalEntity other) || other.isRemoved()) {
             return true;
         }
         int budget = missing == 0 ? 1 : SEND_LIMIT;
-        if (missing == 0) {
+        if (missing == 0 && !changed.isEmpty()) {
             int priority = 2;
-            for (int index = changed.nextSetBit(0); index >= 0 && priority > 0; index = changed.nextSetBit(index + 1)) {
-                if (refresh(manager, index)) {
+            for (int checked = 0; checked < COLUMN_COUNT && priority > 0; checked++) {
+                int index = changedCursor;
+                changedCursor = (changedCursor + 1) % COLUMN_COUNT;
+                if (changed.get(index) && refresh(manager, index)) {
                     priority--;
                 }
             }
         }
         for (int checked = 0; checked < COLUMN_COUNT && budget > 0; checked++) {
-            int index = cursor;
+            int index = columnAt(cursor);
             cursor = (cursor + 1) % COLUMN_COUNT;
             if (missing > 0 && data[index] != null) {
                 continue;
@@ -222,11 +326,45 @@ public final class PortalViewStream {
         }
         viewers.forEach((player, viewer) -> {
             send(player, viewer, other);
-            if (missing == 0) {
-                viewer.entities.send(player, source.getUuid(), viewer.token, other, now);
+            if (viewer.started) {
+                viewer.entities.send(player, source.getUuid(), viewer.token, other);
             }
         });
+        sendBlockChanges();
         return true;
+    }
+
+    private void sendBlockChanges() {
+        if (blocks.isEmpty() && breaking.isEmpty() && broken.isEmpty()) {
+            return;
+        }
+        PacketByteBuf changes = PacketByteBufs.create();
+        try {
+            changes.writeVarInt(blocks.size());
+            for (BlockPos pos : blocks) {
+                new BlockUpdateS2CPacket(world, pos).write(changes);
+            }
+            changes.writeVarInt(breaking.size());
+            for (BlockBreakingProgressS2CPacket progress : breaking.values()) {
+                progress.write(changes);
+            }
+            changes.writeVarInt(broken.size());
+            broken.forEach((pos, id) -> new BlockUpdateS2CPacket(pos, Block.getStateFromRawId(id)).write(changes));
+            viewers.forEach((player, viewer) -> {
+                if (ServerPlayNetworking.canSend(player, BLOCKS)) {
+                    PacketByteBuf packet = PacketByteBufs.create();
+                    packet.writeUuid(source.getUuid());
+                    packet.writeInt(viewer.token);
+                    packet.writeBytes(changes, 0, changes.readableBytes());
+                    ServerPlayNetworking.send(player, BLOCKS, packet);
+                }
+            });
+        } finally {
+            changes.release();
+            blocks.clear();
+            breaking.clear();
+            broken.clear();
+        }
     }
 
     private boolean refresh(ServerChunkManager manager, int index) {
@@ -257,8 +395,8 @@ public final class PortalViewStream {
                 int length = buf.writerIndex();
                 buf.writeInt(0);
                 chunk.getSection(world.sectionCoordToIndex(y)).toPacket(buf);
-                writeLight(buf, lighting.get(LightType.SKY), pos);
-                writeLight(buf, lighting.get(LightType.BLOCK), pos);
+                writeLight(buf, lighting, LightType.SKY, pos);
+                writeLight(buf, lighting, LightType.BLOCK, pos);
                 buf.setInt(length, buf.writerIndex() - length - 4);
             }
             for (int z = 0; z < 16; z++) {
@@ -296,12 +434,29 @@ public final class PortalViewStream {
         }
     }
 
-    private static void writeLight(PacketByteBuf buf, ChunkLightingView light, ChunkSectionPos pos) {
+    private static void writeLight(PacketByteBuf buf, LightingProvider lighting, LightType type, ChunkSectionPos pos) {
+        var light = lighting.get(type);
+        if (light == ChunkLightingView.Empty.INSTANCE) {
+            buf.writeByte(0);
+            return;
+        }
         ChunkNibbleArray array = light.getLightSection(pos);
+        boolean inherited = type == LightType.SKY && array == null;
+        if (inherited) {
+            for (int y = pos.getSectionY() + 1; array == null && y < lighting.getTopY(); y++) {
+                array = light.getLightSection(ChunkSectionPos.from(pos.getSectionX(), y, pos.getSectionZ()));
+            }
+        }
         if (array == null) {
             buf.writeByte(light.getLightLevel(pos.getMinPos()));
         } else if (array.isArrayUninitialized()) {
             buf.writeByte(array.get(0, 0, 0));
+        } else if (inherited) {
+            buf.writeByte(16);
+            byte[] bytes = array.asByteArray();
+            for (int i = 0; i < ChunkNibbleArray.COPY_TIMES; i++) {
+                buf.writeBytes(bytes, 0, ChunkNibbleArray.COPY_BLOCK_SIZE);
+            }
         } else {
             buf.writeByte(16);
             buf.writeBytes(array.asByteArray());
@@ -311,8 +466,8 @@ public final class PortalViewStream {
     private void send(ServerPlayerEntity player, Viewer viewer, PendantPortalEntity other) {
         int sent = 0;
         int bytes = 0;
-        for (int i = 0; i < COLUMN_COUNT; i++) {
-            if (viewer.sent[i] == versions[i]) {
+        for (int i : COLUMN_ORDER) {
+            if (viewer.sent[i] == versions[i] || changed.get(i)) {
                 continue;
             }
             PacketByteBuf buf = PacketByteBufs.create();
@@ -327,6 +482,7 @@ public final class PortalViewStream {
             buf.writeByte(i);
             buf.writeByteArray(data[i]);
             ServerPlayNetworking.send(player, COLUMN, buf);
+            viewer.started = true;
             viewer.sent[i] = versions[i];
             bytes += data[i].length;
             if (++sent == SEND_LIMIT || bytes >= 256 * 1024) {
@@ -336,9 +492,7 @@ public final class PortalViewStream {
     }
 
     private void release() {
-        for (ChunkPos pos : columns) {
-            world.getChunkManager().removeTicket(TICKET, pos, 0, source.getUuid());
-        }
+        world.getChunkManager().removeTicket(TICKET, columns[COLUMN_COUNT / 2], TICKET_RADIUS, source.getUuid());
     }
 
     private static final class Requests {
@@ -358,6 +512,7 @@ public final class PortalViewStream {
         private final int token;
         private final int[] sent = new int[COLUMN_COUNT];
         private final PortalEntityStream entities = new PortalEntityStream();
+        private boolean started;
         private int expires;
 
         private Viewer(int token) {

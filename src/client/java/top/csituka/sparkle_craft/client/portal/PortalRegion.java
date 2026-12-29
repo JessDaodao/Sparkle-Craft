@@ -31,6 +31,7 @@ import top.csituka.sparkle_craft.portal.PendantPortalEntity;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -94,6 +95,12 @@ final class PortalRegion implements BlockRenderView {
         return true;
     }
 
+    boolean loaded(int chunkX, int chunkZ) {
+        int x = chunkX - minX;
+        int z = chunkZ - minZ;
+        return x >= 0 && x < SIDE && z >= 0 && z < SIDE && columns[z * SIDE + x] != null;
+    }
+
     int read(int index, byte[] bytes) {
         PacketByteBuf buf = new PacketByteBuf(Unpooled.wrappedBuffer(bytes));
         try {
@@ -104,7 +111,8 @@ final class PortalRegion implements BlockRenderView {
                 int length = buf.readInt();
                 int start = buf.readerIndex();
                 Section old = columns[index] == null ? null : columns[index].sections[i];
-                if (old != null && Arrays.equals(old.encoded, 0, old.encoded.length, bytes, start, start + length)) {
+                if (old != null && old.encoded != null
+                        && Arrays.equals(old.encoded, 0, old.encoded.length, bytes, start, start + length)) {
                     sections[i] = old;
                     buf.skipBytes(length);
                     continue;
@@ -157,6 +165,44 @@ final class PortalRegion implements BlockRenderView {
         }
     }
 
+    boolean updateBlock(BlockPos pos, BlockState state, BitSet copied) {
+        Section old = section(pos);
+        if (old == null || getBlockState(pos) == state) {
+            return false;
+        }
+        int index = index(pos);
+        int y = (pos.getY() >> 4) - minY;
+        int key = y * COLUMN_COUNT + index;
+        Column column = columns[index];
+        if (!copied.get(key)) {
+            Section[] sections = column.sections.clone();
+            sections[y] = new Section(copyStates(old), old.sky, old.block, null);
+            columns[index] = column = new Column(sections, column.top, new HashMap<>(column.entities));
+            copied.set(key);
+        }
+        column.sections[y].states.setBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15, state);
+        BlockEntity entity = column.entities.get(pos);
+        if (entity != null && !entity.getType().supports(state)) {
+            column.entities.remove(pos);
+        }
+        return true;
+    }
+
+    private ChunkSection copyStates(Section section) {
+        PacketByteBuf buf = new PacketByteBuf(section.encoded == null
+                ? Unpooled.buffer(section.states.getPacketSize()) : Unpooled.wrappedBuffer(section.encoded));
+        try {
+            if (section.encoded == null) {
+                section.states.toPacket(buf);
+            }
+            ChunkSection copy = new ChunkSection(world.getRegistryManager().get(RegistryKeys.BIOME));
+            copy.readDataPacket(buf);
+            return copy;
+        } finally {
+            buf.release();
+        }
+    }
+
     private static ChunkNibbleArray readLight(PacketByteBuf buf) {
         int value = buf.readUnsignedByte();
         if (value < 16) {
@@ -194,7 +240,8 @@ final class PortalRegion implements BlockRenderView {
 
     int precipitationHeight(BlockPos pos) {
         int column = index(pos);
-        return column < 0 ? world.getTopY() : columns[column].top[(pos.getZ() & 15) * 16 + (pos.getX() & 15)];
+        return column < 0 || columns[column] == null ? world.getTopY()
+                : columns[column].top[(pos.getZ() & 15) * 16 + (pos.getX() & 15)];
     }
 
     @Override

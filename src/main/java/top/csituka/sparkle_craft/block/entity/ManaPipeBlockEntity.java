@@ -4,9 +4,13 @@ import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.nbt.NbtCompound;
+import net.minecraft.network.listener.ClientPlayPacketListener;
+import net.minecraft.network.packet.Packet;
+import net.minecraft.network.packet.s2c.play.BlockEntityUpdateS2CPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.world.World;
+import org.jetbrains.annotations.Nullable;
 import top.csituka.sparkle_craft.block.ModBlocks;
 import top.csituka.sparkle_craft.block.custom.CrystalManaExtractorBlock;
 import top.csituka.sparkle_craft.block.custom.ManaPipeBlock;
@@ -23,16 +27,36 @@ public class ManaPipeBlockEntity extends BlockEntity {
 
     public static final int MAX_MANA = 100;
     public static final int TRANSFER_RATE = 10;
+    private static final int FLOW_VISIBLE_TICKS = 8;
+    private static final int FLOW_IN = 1;
+    private static final int FLOW_OUT = 2;
+    private static final Direction[] SIDES = Direction.values();
     private static final int TANK_CONNECTION_DIRECTION_DELAY_TICKS = 20;
     private static final String TANK_CONNECTION_FLOW_NBT_PREFIX = "TankConnectionFlow_";
     private static final Map<World, ManaNetworkCache> NETWORK_CACHES = new WeakHashMap<>();
 
     private int mana;
+    private final long[] flowUntil = new long[SIDES.length];
+    private int flowMask;
+    private int lastSentFlowMask;
     private final EnumMap<Direction, TankConnectionFlow> tankConnectionFlows =
             new EnumMap<>(Direction.class);
 
     public int getMana() {
         return mana;
+    }
+
+    public boolean hasFlow() {
+        return flowMask != 0;
+    }
+
+    @Nullable
+    public Direction getFlowDirection(Direction side) {
+        return switch ((flowMask >> (side.getId() * 2)) & 3) {
+            case FLOW_IN -> side.getOpposite();
+            case FLOW_OUT -> side;
+            default -> null;
+        };
     }
 
     public ManaPipeBlockEntity(BlockPos pos, BlockState state) {
@@ -52,7 +76,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
         boolean connectedToTank = hasAdjacentManaTank(world, pos, currentState);
         int pullBudget = Math.min(TRANSFER_RATE, MAX_MANA - blockEntity.mana);
         if (pullBudget > 0) {
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : SIDES) {
                 if (!currentState.get(ManaPipeBlock.getConnectionProperty(direction))) {
                     continue;
                 }
@@ -65,6 +89,9 @@ public class ManaPipeBlockEntity extends BlockEntity {
                         direction.getOpposite())) {
                     int extracted = extractor.extractMana(pullBudget);
                     blockEntity.mana += extracted;
+                    if (extracted > 0) {
+                        blockEntity.recordFlow(direction, FLOW_IN);
+                    }
                     if (cachedNetworkState != null) {
                         cachedNetworkState.consumeTankDemand(extracted);
                     }
@@ -86,7 +113,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
                 ? 0
                 : Math.min(pullBudget, networkState.getRemainingTankDemand());
         if (tankPullBudget > 0) {
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : SIDES) {
                 if (!currentState.get(ManaPipeBlock.getConnectionProperty(direction))) {
                     continue;
                 }
@@ -96,6 +123,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
                     int extracted = tank.extractMana(tankPullBudget);
                     blockEntity.mana += extracted;
                     if (extracted > 0) {
+                        blockEntity.recordFlow(direction, FLOW_IN);
                         blockEntity.markTankConnectionFlow(
                                 direction, TankConnectionDirection.OUTPUT);
                         networkState.consumeTankDemand(extracted);
@@ -108,7 +136,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
             }
         }
 
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : SIDES) {
             if (!currentState.get(ManaPipeBlock.getConnectionProperty(direction))) {
                 continue;
             }
@@ -116,14 +144,17 @@ public class ManaPipeBlockEntity extends BlockEntity {
             if (neighbor instanceof ManaPipeBlockEntity pipe) {
                 int amount = Math.min(TRANSFER_RATE, (blockEntity.mana - pipe.mana) / 2);
                 if (amount > 0) {
-                    int inserted = pipe.receiveMana(amount);
+                    int inserted = pipe.receiveMana(direction.getOpposite(), amount);
                     blockEntity.mana -= inserted;
+                    if (inserted > 0) {
+                        blockEntity.recordFlow(direction, FLOW_OUT);
+                    }
                 }
             }
         }
 
         int pushBudget = Math.min(TRANSFER_RATE, blockEntity.mana);
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : SIDES) {
             if (pushBudget == 0
                     || !currentState.get(ManaPipeBlock.getConnectionProperty(direction))) {
                 continue;
@@ -133,12 +164,15 @@ public class ManaPipeBlockEntity extends BlockEntity {
                 int inserted = beacon.receiveMana(pushBudget);
                 blockEntity.mana -= inserted;
                 pushBudget -= inserted;
+                if (inserted > 0) {
+                    blockEntity.recordFlow(direction, FLOW_OUT);
+                }
             }
         }
 
         if (networkState != null && pushBudget > 0
                 && networkState.getRemainingTankDemand() == 0) {
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : SIDES) {
                 if (pushBudget == 0
                         || !currentState.get(ManaPipeBlock.getConnectionProperty(direction))
                         || !blockEntity.canPushToTank(direction)) {
@@ -150,6 +184,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
                     if (inserted > 0) {
                         blockEntity.mana -= inserted;
                         pushBudget -= inserted;
+                        blockEntity.recordFlow(direction, FLOW_OUT);
                         blockEntity.markTankConnectionFlow(
                                 direction, TankConnectionDirection.INPUT);
                     }
@@ -164,7 +199,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
     }
 
     private static boolean hasAdjacentManaTank(World world, BlockPos pos, BlockState state) {
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : SIDES) {
             if (!state.get(ManaPipeBlock.getConnectionProperty(direction))) {
                 continue;
             }
@@ -201,7 +236,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
                 storedPipeMana += pipe.mana;
             }
 
-            for (Direction direction : Direction.values()) {
+            for (Direction direction : SIDES) {
                 if (!currentState.get(ManaPipeBlock.getConnectionProperty(direction))) {
                     continue;
                 }
@@ -246,7 +281,7 @@ public class ManaPipeBlockEntity extends BlockEntity {
             return;
         }
         boolean changed = false;
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : SIDES) {
             if (!state.get(ManaPipeBlock.getConnectionProperty(direction))
                     || !(world.getBlockEntity(pos.offset(direction))
                     instanceof ManaTankBlockEntity)) {
@@ -290,14 +325,21 @@ public class ManaPipeBlockEntity extends BlockEntity {
         markDirty();
     }
 
-    private int receiveMana(int amount) {
+    private int receiveMana(Direction side, int amount) {
         int inserted = Math.min(Math.max(0, amount), MAX_MANA - mana);
         if (inserted > 0) {
             mana += inserted;
+            recordFlow(side, FLOW_IN);
             markDirty();
             syncManaState();
         }
         return inserted;
+    }
+
+    private void recordFlow(Direction side, int flow) {
+        int shift = side.getId() * 2;
+        flowMask = (flowMask & ~(3 << shift)) | (flow << shift);
+        flowUntil[side.getId()] = world.getTime() + FLOW_VISIBLE_TICKS;
     }
 
     private void syncManaState() {
@@ -305,11 +347,26 @@ public class ManaPipeBlockEntity extends BlockEntity {
             return;
         }
         BlockState state = world.getBlockState(pos);
+        if (!state.isOf(ModBlocks.MANA_PIPE)) {
+            return;
+        }
+        if (hasFlow()) {
+            long now = world.getTime();
+            for (Direction side : SIDES) {
+                if (flowUntil[side.getId()] <= now
+                        || !state.get(ManaPipeBlock.getConnectionProperty(side))) {
+                    flowMask &= ~(3 << (side.getId() * 2));
+                }
+            }
+        }
         boolean hasMana = mana > 0;
-        if (state.isOf(ModBlocks.MANA_PIPE) && state.get(ManaPipeBlock.HAS_MANA) != hasMana) {
+        if (state.get(ManaPipeBlock.HAS_MANA) != hasMana) {
             world.setBlockState(pos, state.with(ManaPipeBlock.HAS_MANA, hasMana),
                     Block.NOTIFY_LISTENERS);
+        } else if (flowMask != lastSentFlowMask) {
+            world.updateListeners(pos, state, state, Block.NOTIFY_LISTENERS);
         }
+        lastSentFlowMask = flowMask;
     }
 
     private enum TankConnectionDirection {
@@ -351,6 +408,18 @@ public class ManaPipeBlockEntity extends BlockEntity {
     }
 
     @Override
+    public Packet<ClientPlayPacketListener> toUpdatePacket() {
+        return BlockEntityUpdateS2CPacket.create(this);
+    }
+
+    @Override
+    public NbtCompound toInitialChunkDataNbt() {
+        NbtCompound nbt = new NbtCompound();
+        nbt.putShort("Flow", (short) flowMask);
+        return nbt;
+    }
+
+    @Override
     protected void writeNbt(NbtCompound nbt) {
         super.writeNbt(nbt);
         nbt.putInt("Mana", mana);
@@ -367,9 +436,13 @@ public class ManaPipeBlockEntity extends BlockEntity {
     @Override
     public void readNbt(NbtCompound nbt) {
         super.readNbt(nbt);
+        flowMask = nbt.getShort("Flow");
+        if (!nbt.contains("Mana")) {
+            return;
+        }
         mana = Math.max(0, Math.min(MAX_MANA, nbt.getInt("Mana")));
         tankConnectionFlows.clear();
-        for (Direction direction : Direction.values()) {
+        for (Direction direction : SIDES) {
             int encodedFlow = nbt.getInt(TANK_CONNECTION_FLOW_NBT_PREFIX + direction.getName());
             if (encodedFlow == 0) {
                 continue;

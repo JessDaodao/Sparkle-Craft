@@ -1,6 +1,12 @@
 {
-  "parent": "minecraft:block/cube_all",
+  "parent": "minecraft:block/cube",
   "textures": {
-    "all": "sparkle-craft:block/crystal_mana_extractor"
+    "particle": "sparkle-craft:block/crystal_mana_extractor_side",
+    "north": "sparkle-craft:block/crystal_mana_extractor_front",
+    "south": "sparkle-craft:block/crystal_mana_extractor_back",
+    "east": "sparkle-craft:block/crystal_mana_extractor_front",
+    "west": "sparkle-craft:block/crystal_mana_extractor_front",
+    "up": "sparkle-craft:block/crystal_mana_extractor_side",
+    "down": "sparkle-craft:block/crystal_mana_extractor_side"
   }
 }

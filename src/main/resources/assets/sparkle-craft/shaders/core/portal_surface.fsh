@@ -22,6 +22,9 @@ vec3 ripple(vec2 uv) {
 }
 
 void main() {
+    if (projected.w <= 0.0 || projected.z > projected.w) {
+        discard;
+    }
     vec2 screen = projected.xy / projected.w * 0.5 + 0.5;
     gl_FragDepth = clamp(projected.z / projected.w * 0.5 + 0.5, 0.0, 1.0);
     if (Reveal >= 1.0) {

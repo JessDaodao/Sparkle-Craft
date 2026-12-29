@@ -18,6 +18,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL30;
+import top.csituka.sparkle_craft.portal.PendantPortalEntity;
 import top.csituka.sparkle_craft.sparkle_craft;
 
 import java.util.List;
@@ -29,6 +30,9 @@ final class PortalScene {
     private static ShaderProgram sky;
     private static ShaderProgram terrain;
     private static SimpleFramebuffer target;
+    private static SimpleFramebuffer passageTarget;
+
+    private record ReturnSurface(Matrix4f matrix, boolean rendered) {}
 
     static void register() {
         CoreShaderRegistrationCallback.EVENT.register(context -> {
@@ -47,15 +51,35 @@ final class PortalScene {
     }
 
     static void release() {
-        if (target != null) {
+        releasePassage();
+        delete(target);
+        target = null;
+    }
+
+    static void releasePassage() {
+        delete(passageTarget);
+        passageTarget = null;
+    }
+
+    private static void delete(SimpleFramebuffer buffer) {
+        if (buffer != null) {
             int previous = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
-            target.delete();
-            target = null;
+            buffer.delete();
             GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, previous);
         }
     }
 
-    static void draw(WorldRenderContext context, PortalWindows.Surface window, PortalWindows.View view, int ticks,
+    private static SimpleFramebuffer resize(SimpleFramebuffer buffer, int width, int height) {
+        if (buffer == null) {
+            return new SimpleFramebuffer(width, height, true, MinecraftClient.IS_SYSTEM_MAC);
+        }
+        if (buffer.textureWidth != width || buffer.textureHeight != height) {
+            buffer.resize(width, height, MinecraftClient.IS_SYSTEM_MAC);
+        }
+        return buffer;
+    }
+
+    static void draw(WorldRenderContext context, PortalWindows.Surface window, PortalWindows.View view,
                      PortalRenderState state) {
         Matrix4f pose = new Matrix4f(RenderSystem.getModelViewMatrix()).mul(window.pose());
         Matrix4f projection = context.projectionMatrix();
@@ -66,22 +90,24 @@ final class PortalScene {
         if (bounds.width() <= 0 || bounds.height() <= 0) {
             return;
         }
-        float reveal = 0;
-        boolean rendered = false;
-        if (view != null && view.ready()) {
-            try {
-                PortalCamera camera = new PortalCamera(pose, projection, view.region.yaw, bounds, width, height);
-                renderDestination(context, view, camera, bounds, width, height, null);
-                reveal = view.reveal(context.tickDelta());
-                rendered = true;
-            } catch (RuntimeException error) {
-                view.fail(error);
-            } finally {
-                state.restoreTarget();
-            }
+        float reveal = renderWindow(context, view, pose, bounds, width, height) ? view.reveal(context.tickDelta()) : 0;
+        state.restoreTarget();
+        drawSurface(matrix, window.size(), reveal, context.tickDelta());
+    }
+
+    private static boolean renderWindow(WorldRenderContext context, PortalWindows.View view, Matrix4f pose,
+                                        PortalCamera.Bounds bounds, int width, int height) {
+        if (view == null || !view.displayable()) {
+            return false;
         }
-        if (rendered || PortalWindows.needsMask(window.portal())) {
-            drawSurface(matrix, window.size(), reveal, ((ticks % 72000) + context.tickDelta()) / 20);
+        try {
+            PortalCamera camera = new PortalCamera(pose, context.projectionMatrix(), view.region.yaw, bounds, width, height);
+            target = resize(target, width, height);
+            renderDestination(context, view, camera, bounds, target, null, null);
+            return true;
+        } catch (RuntimeException error) {
+            view.fail(error);
+            return false;
         }
     }
 
@@ -95,13 +121,22 @@ final class PortalScene {
         PortalCamera.Bounds screen = new PortalCamera.Bounds(0, 0, width, height);
         PortalCamera camera = new PortalCamera(new Matrix4f(RenderSystem.getModelViewMatrix()).mul(pose),
                 context.projectionMatrix(), screen);
-        renderDestination(context, passage.view, camera, screen, width, height, passage);
+        Matrix4f returnPose = new Matrix4f(camera.view).rotateY((float) -Math.toRadians(passage.view.region.yaw));
+        Matrix4f returnMatrix = new Matrix4f(camera.projection).mul(returnPose);
+        PortalCamera.Bounds bounds = PortalCamera.Bounds.of(returnMatrix, PendantPortalEntity.INNER_SCALE, width, height);
+        ReturnSurface window = null;
+        if (bounds.width() > 0 && bounds.height() > 0) {
+            boolean rendered = renderWindow(context, passage.reverse, returnPose, bounds, width, height);
+            window = new ReturnSurface(returnMatrix, rendered);
+        }
+        passageTarget = resize(passageTarget, width, height);
+        renderDestination(context, passage.view, camera, screen, passageTarget, passage, window);
         state.restoreTarget();
         RenderSystem.disableDepthTest();
         RenderSystem.depthMask(false);
         RenderSystem.disableCull();
-        surface.addSampler("Mask", target);
-        surface.addSampler("Scene", target);
+        surface.addSampler("Mask", passageTarget);
+        surface.addSampler("Scene", passageTarget);
         surface.getUniform("PortalMatrix").set(new Matrix4f());
         surface.getUniform("Reveal").set(1f);
         surface.getUniform("Opacity").set(opacity);
@@ -114,13 +149,9 @@ final class PortalScene {
     }
 
     private static void renderDestination(WorldRenderContext context, PortalWindows.View view, PortalCamera camera,
-                                          PortalCamera.Bounds bounds, int width, int height, PortalHandoff passage) {
-        if (target == null) {
-            target = new SimpleFramebuffer(width, height, true, MinecraftClient.IS_SYSTEM_MAC);
-        } else if (target.textureWidth != width || target.textureHeight != height) {
-            target.resize(width, height, MinecraftClient.IS_SYSTEM_MAC);
-        }
-        target.beginWrite(true);
+                                          PortalCamera.Bounds bounds, SimpleFramebuffer output, PortalHandoff passage,
+                                          ReturnSurface window) {
+        output.beginWrite(true);
         RenderSystem.setShaderColor(1, 1, 1, 1);
         RenderSystem.enableScissor(bounds.x(), bounds.y(), bounds.width(), bounds.height());
         RenderSystem.depthMask(true);
@@ -148,7 +179,11 @@ final class PortalScene {
         terrain.getUniform("Horizon").set(fog);
         terrain.getUniform("Range").set(PortalTerrain.RANGE);
         drawTerrain(meshes, false);
-        view.objects.draw(context, view, camera, target, fog, passage);
+        if (window != null) {
+            drawSurface(window.matrix(), PendantPortalEntity.INNER_SCALE, window.rendered() ? 1 : 0, context.tickDelta());
+            RenderSystem.enableCull();
+        }
+        view.objects.draw(context, view, camera, output, fog, passage);
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);
         RenderSystem.depthMask(true);
@@ -188,7 +223,7 @@ final class PortalScene {
         }
     }
 
-    private static void drawSurface(Matrix4f matrix, float size, float reveal, float seconds) {
+    private static void drawSurface(Matrix4f matrix, float size, float reveal, float delta) {
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);
         RenderSystem.depthMask(true);
@@ -199,7 +234,7 @@ final class PortalScene {
         surface.getUniform("PortalMatrix").set(matrix);
         surface.getUniform("Reveal").set(reveal);
         surface.getUniform("Opacity").set(1f);
-        surface.getUniform("Seconds").set(seconds);
+        surface.getUniform("Seconds").set(((PortalWindows.ticks % 72000) + delta) / 20);
         float half = PortalCamera.HALF * size;
         float third = PortalCamera.THIRD * size;
         QUAD.begin(VertexFormat.DrawMode.TRIANGLES, VertexFormats.POSITION_TEXTURE);

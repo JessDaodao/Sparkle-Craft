@@ -1,8 +1,8 @@
 package top.csituka.sparkle_craft.client.screen;
 
-import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
+import net.minecraft.client.font.MultilineText;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.tooltip.Tooltip;
@@ -22,6 +22,7 @@ import net.minecraft.util.Util;
 import net.minecraft.util.math.MathHelper;
 import org.lwjgl.glfw.GLFW;
 import top.csituka.sparkle_craft.client.PendantAnimation;
+import top.csituka.sparkle_craft.client.render.PendantBackground;
 import top.csituka.sparkle_craft.item.ModItems;
 import top.csituka.sparkle_craft.portal.PendantTravel;
 import top.csituka.sparkle_craft.portal.PendantTravel.Destination;
@@ -35,12 +36,14 @@ import java.util.Map;
 import java.util.stream.IntStream;
 
 public final class PendantScreen extends Screen {
-    private static final Identifier NEBULA = new Identifier(sparkle_craft.MOD_ID, "textures/gui/pendant_nebula.png");
     private static final Identifier PENDANT = new Identifier(sparkle_craft.MOD_ID, "textures/item/triangle_pendant.png");
     private static final String PREFIX = "gui.sparkle-craft.pendant.";
     private static final int FADE_MS = 200;
     private static final int FLY_IN_MS = 320;
     private static final float START_SCALE = 1.35f;
+    private static final int HEADER_HEIGHT = 24;
+    private static final int ROW_HEIGHT = 28;
+    private static final int PAGE_BUTTON_WIDTH = 32;
     private final ItemStack pendant = new ItemStack(ModItems.TRIANGLE_PENDANT);
     private final int token;
     private final List<Destination> choices;
@@ -53,13 +56,15 @@ public final class PendantScreen extends Screen {
     private TextFieldWidget search;
     private Destination pending;
     private ItemStack pendingIcon;
-    private Text error;
+    private MultilineText footerText;
+    private int footerColor;
     private boolean finished;
     private String dimension;
     private boolean structure;
     private int page;
     private int left;
     private int top;
+    private int toolbarY;
     private int span;
     private int footer;
     private long openedAt = -1;
@@ -76,15 +81,18 @@ public final class PendantScreen extends Screen {
     protected void init() {
         String query = search == null ? "" : search.getText();
         slots.clear();
-        span = Math.min(width - 32, 520);
+        span = Math.min(width * 3 / 4, 464);
         left = (width - span) / 2;
         Identifier world = client.world.getRegistryKey().getValue();
         String name = Text.translatableWithFallback(PREFIX + world.toTranslationKey("dimension"), world.toString()).getString();
-        dimension = textRenderer.trimToWidth(name, Math.max(0, span - textRenderer.getWidth(title) - 62));
-        int columns = span >= 404 ? 3 : 2;
-        int rows = MathHelper.clamp((height - 112) / 28, 1, 7);
-        top = (height - (rows * 28 + 90)) / 2;
-        footer = top + 70 + rows * 28;
+        dimension = textRenderer.trimToWidth(name, Math.max(0, span - 52));
+        int columns = span >= 360 ? 3 : 2;
+        int fixedHeight = HEADER_HEIGHT + 2 * ROW_HEIGHT;
+        int rows = MathHelper.clamp((height * 3 / 4 - fixedHeight) / ROW_HEIGHT, 1, 6);
+        int menuHeight = fixedHeight + rows * ROW_HEIGHT;
+        top = (height - menuHeight) / 2;
+        toolbarY = top + HEADER_HEIGHT;
+        footer = top + menuHeight - 20;
         button(left + span - 19, top, 19, Text.literal("×"), b -> close()).setTooltip(Tooltip.of(Text.translatable("gui.cancel")));
         if (pending != null) {
             button(width / 2 - 44, height / 2 + 24, 88, Text.translatable("gui.cancel"), b -> close());
@@ -92,12 +100,12 @@ public final class PendantScreen extends Screen {
         }
 
         int tab = Math.min(94, span / 4);
-        biomes = button(left, top + 34, tab, Text.translatable(PREFIX + "biomes"), b -> changeTab(false));
-        structures = button(left + tab + 4, top + 34, tab, Text.translatable(PREFIX + "structures"), b -> changeTab(true));
+        biomes = button(left, toolbarY, tab, Text.translatable(PREFIX + "biomes"), b -> changeTab(false));
+        structures = button(left + tab + 4, toolbarY, tab, Text.translatable(PREFIX + "structures"), b -> changeTab(true));
 
         int searchX = left + tab * 2 + 20;
         Text placeholder = Text.translatable(PREFIX + "search");
-        search = addDrawableChild(new TextFieldWidget(textRenderer, searchX + 6, top + 40,
+        search = addDrawableChild(new TextFieldWidget(textRenderer, searchX + 6, toolbarY + 6,
                 left + span - searchX - 12, 10, placeholder));
         search.setDrawsBackground(false);
         search.setMaxLength(100);
@@ -109,10 +117,10 @@ public final class PendantScreen extends Screen {
         for (int i = 0; i < columns * rows; i++) {
             int slot = i;
             slots.add(addDrawableChild(new TravelButton(left + i % columns * columnWidth,
-                    top + 62 + i / columns * 28, columnWidth - 4, 24, Text.empty(), b -> choose(slot))));
+                    toolbarY + (1 + i / columns) * ROW_HEIGHT, columnWidth - 4, 24, Text.empty(), b -> choose(slot))));
         }
-        back = button(left, footer, 32, Text.literal("‹"), b -> turnPage(-1));
-        next = button(left + span - 32, footer, 32, Text.literal("›"), b -> turnPage(1));
+        back = button(left, footer, PAGE_BUTTON_WIDTH, Text.literal("‹"), b -> turnPage(-1));
+        next = button(left + span - PAGE_BUTTON_WIDTH, footer, PAGE_BUTTON_WIDTH, Text.literal("›"), b -> turnPage(1));
         filter(page);
     }
 
@@ -141,9 +149,14 @@ public final class PendantScreen extends Screen {
         return Math.max(1, (filtered.size() + slots.size() - 1) / slots.size());
     }
 
+    private void setFooter(Text text, int color) {
+        footerText = MultilineText.create(textRenderer, text, span - 2 * PAGE_BUTTON_WIDTH - 8);
+        footerColor = color;
+    }
+
     private void turnPage(int direction) {
-        error = null;
         page = MathHelper.clamp(page + direction, 0, pages() - 1);
+        setFooter(Text.translatable(PREFIX + "page", page + 1, pages(), filtered.size()), 0xD8D3FF);
         biomes.highlight = !structure;
         structures.highlight = structure;
         back.active = page > 0;
@@ -193,7 +206,8 @@ public final class PendantScreen extends Screen {
             case BLOCKED, NOT_FOUND -> {
                 pending = null;
                 clearAndInit();
-                error = Text.translatable(PREFIX + (result == PendantTravel.Result.BLOCKED ? "blocked" : "not_found"));
+                String key = result == PendantTravel.Result.BLOCKED ? "blocked" : "not_found";
+                setFooter(Text.translatable(PREFIX + key), 0xFFBBAA);
             }
         }
     }
@@ -249,7 +263,7 @@ public final class PendantScreen extends Screen {
         mouseX = menuCoordinate(mouseX, width);
         mouseY = menuCoordinate(mouseY, height);
         if (pending == null && button == 0 && mouseX >= search.getX() - 6 && mouseX < left + span
-                && mouseY >= top + 34 && mouseY < top + 54) {
+                && mouseY >= toolbarY && mouseY < toolbarY + 20) {
             mouseX = MathHelper.clamp(mouseX, search.getX(), search.getX() + search.getWidth() - 1);
             mouseY = search.getY() + 5;
         }
@@ -275,13 +289,7 @@ public final class PendantScreen extends Screen {
             openedAt = now;
         }
         long elapsed = now - openedAt;
-        float fade = PendantAnimation.smooth((float) elapsed / FADE_MS);
-        RenderSystem.enableBlend();
-        RenderSystem.defaultBlendFunc();
-        context.setShaderColor(1, 1, 1, fade);
-        context.drawTexture(NEBULA, 0, 0, width, height, 0, 0, 512, 288, 512, 288);
-        context.setShaderColor(1, 1, 1, 1);
-        RenderSystem.disableBlend();
+        PendantBackground.draw(context, elapsed, PendantAnimation.smooth((float) elapsed / FADE_MS));
         if (elapsed <= FADE_MS) {
             return;
         }
@@ -312,10 +320,7 @@ public final class PendantScreen extends Screen {
 
     private void renderMenu(DrawContext context, int mouseX, int mouseY, float delta) {
         context.drawItem(pendant, left, top + 2);
-        context.drawTextWithShadow(textRenderer, title, left + 22, top + 6, 0xFFF1CC);
-        context.drawTextWithShadow(textRenderer, dimension, left + span - 30 - textRenderer.getWidth(dimension),
-                top + 6, 0xB8DAFF);
-        context.drawHorizontalLine(left, left + span - 1, top + 25, 0x708D85DA);
+        context.drawTextWithShadow(textRenderer, dimension, left + 22, top + 6, 0xB8DAFF);
         if (pending != null) {
             context.drawItem(pendingIcon, width / 2 - 8, height / 2 - 28);
             String name = textRenderer.trimToWidth(pending.name().getString(), span - 110);
@@ -327,15 +332,14 @@ public final class PendantScreen extends Screen {
             super.render(context, mouseX, mouseY, delta);
             return;
         }
-        context.drawHorizontalLine(search.getX() - 6, left + span - 1, top + 53,
+        context.drawHorizontalLine(search.getX() - 6, left + span - 1, toolbarY + 19,
                 search.isFocused() ? 0xFFB6F8FF : 0xB0C2B8ED);
         if (filtered.isEmpty()) {
             context.drawCenteredTextWithShadow(textRenderer, Text.translatable(PREFIX + "empty"),
-                    width / 2, (top + 62 + footer) / 2 - 6, 0xD8CFF1);
+                    width / 2, (toolbarY + ROW_HEIGHT + footer) / 2 - 6, 0xD8CFF1);
         }
-        Text footerText = error == null ? Text.translatable(PREFIX + "page", page + 1, pages(), filtered.size()) : error;
-        context.drawCenteredTextWithShadow(textRenderer, footerText, width / 2, footer + 6,
-                error == null ? 0xD8D3FF : 0xFFBBAA);
+        footerText.drawCenterWithShadow(context, width / 2, footer + 10 - footerText.count() * textRenderer.fontHeight / 2,
+                textRenderer.fontHeight, footerColor);
         super.render(context, mouseX, mouseY, delta);
     }
 

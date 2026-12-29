@@ -40,7 +40,7 @@ final class PortalTerrain implements AutoCloseable {
     static final float RANGE = RADIUS * 16 - 5;
     private static final int BATCH_SIZE = 32;
     private static final ArrayDeque<Builder> FREE = new ArrayDeque<>();
-    private static final BufferBuilder INDICES = new BufferBuilder(8192);
+    private static final BufferBuilder INDICES = new BufferBuilder(RenderLayer.getTranslucent().getExpectedBufferSize());
     private static int allocated;
 
     enum Layer { SOLID, CUTOUT, TRANSLUCENT }
@@ -62,6 +62,8 @@ final class PortalTerrain implements AutoCloseable {
 
     private final Map<Integer, List<Mesh>> sections = new HashMap<>();
     private final BitSet dirty = new BitSet();
+    private final BitSet urgent = new BitSet();
+    private final BitSet near = new BitSet();
     private int total;
     private boolean building;
     private int cursor;
@@ -69,7 +71,16 @@ final class PortalTerrain implements AutoCloseable {
     private boolean failed;
 
     void changed(PortalRegion region, int index, int changes) {
-        total = COLUMN_COUNT * region.height;
+        if (total == 0) {
+            total = COLUMN_COUNT * region.height;
+            int center = (BlockPos.ofFloored(region.center).getY() >> 4) - region.minY;
+            for (int y = Math.max(0, center - 1); y <= Math.min(region.height - 1, center + 1); y++) {
+                for (int z = RADIUS - 1; z <= RADIUS + 1; z++) {
+                    int start = y * COLUMN_COUNT + z * SIDE + RADIUS - 1;
+                    near.set(start, start + 3);
+                }
+            }
+        }
         int x = index % SIDE;
         int z = index / SIDE;
         int adjacent = changes | changes << 1 | changes >> 1;
@@ -80,7 +91,31 @@ final class PortalTerrain implements AutoCloseable {
                 }
                 for (int y = 0; y < region.height; y++) {
                     if ((adjacent & 1 << y) != 0) {
-                        dirty.set(y * COLUMN_COUNT + row * SIDE + col);
+                        int section = y * COLUMN_COUNT + row * SIDE + col;
+                        dirty.set(section);
+                        if (near.get(section)) {
+                            urgent.set(section);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void blockChanged(PortalRegion region, BlockPos pos) {
+        int minX = Math.max(0, ((pos.getX() - 1) >> 4) - region.minX);
+        int maxX = Math.min(SIDE - 1, ((pos.getX() + 1) >> 4) - region.minX);
+        int minZ = Math.max(0, ((pos.getZ() - 1) >> 4) - region.minZ);
+        int maxZ = Math.min(SIDE - 1, ((pos.getZ() + 1) >> 4) - region.minZ);
+        int minY = Math.max(0, ((pos.getY() - 1) >> 4) - region.minY);
+        int maxY = Math.min(region.height - 1, ((pos.getY() + 1) >> 4) - region.minY);
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                if (region.hasNeighbors(x, z)) {
+                    for (int y = minY; y <= maxY; y++) {
+                        int index = y * COLUMN_COUNT + z * SIDE + x;
+                        urgent.set(index);
+                        dirty.set(index);
                     }
                 }
             }
@@ -89,6 +124,10 @@ final class PortalTerrain implements AutoCloseable {
 
     boolean ready() {
         return !closed && !failed && total > 0 && sections.size() == total;
+    }
+
+    boolean nearReady() {
+        return !closed && !failed && total > 0 && near.isEmpty();
     }
 
     boolean failed() {
@@ -107,10 +146,12 @@ final class PortalTerrain implements AutoCloseable {
             allocated++;
         }
         Builder builder = FREE.removeFirst();
-        int[] batch = IntStream.range(0, total).map(i -> (i + cursor) % total)
-                .filter(dirty::get).limit(BATCH_SIZE).toArray();
+        int[] batch = IntStream.concat(urgent.stream(), IntStream.range(0, total)
+                .map(i -> (i + cursor) % total).filter(i -> dirty.get(i) && !urgent.get(i)))
+                .limit(BATCH_SIZE).toArray();
         cursor = (batch[batch.length - 1] + 1) % total;
         for (int index : batch) {
+            urgent.clear(index);
             dirty.clear(index);
         }
         building = true;
@@ -153,6 +194,7 @@ final class PortalTerrain implements AutoCloseable {
     private void upload(Builder builder, int[] batch) {
         try {
             for (int index : batch) {
+                near.clear(index);
                 List<Mesh> old = sections.put(index, new ArrayList<>());
                 if (old != null) {
                     release(old);

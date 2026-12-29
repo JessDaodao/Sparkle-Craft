@@ -11,6 +11,5 @@ out vec4 projected;
 void main() {
     portalUV = UV0;
     projected = PortalMatrix * vec4(Position, 1.0);
-    gl_Position = projected;
-    gl_Position.z = max(gl_Position.z, -gl_Position.w);
+    gl_Position = vec4(projected.xy, 0.0, projected.w);
 }

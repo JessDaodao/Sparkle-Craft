@@ -18,6 +18,7 @@ public class ModItemGroups {
             .entries((displayContext, entries) -> {
                 entries.add(ModItems.MAGIC_CRYSTAL);
                 entries.add(ModItems.TRIANGLE_PENDANT);
+                entries.add(ModItems.LEVITATION_STAFF);
                 entries.add(ModBlocks.MAGIC_CRYSTAL_ORE);
                 entries.add(ModBlocks.DEEPSLATE_MAGIC_CRYSTAL_ORE);
                 entries.add(ModBlocks.CRYSTAL_MANA_EXTRACTOR);

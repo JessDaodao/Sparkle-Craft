@@ -9,7 +9,11 @@ import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.BlockBreakingInfo;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.network.packet.s2c.play.BlockBreakingProgressS2CPacket;
+import net.minecraft.network.packet.s2c.play.BlockUpdateS2CPacket;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -33,12 +37,11 @@ public final class PortalWindows {
     private static final int MELT_TICKS = 24;
     private static final int UNFINISHED_VIEW_TIMEOUT = 80;
     private static final int DETACHED_VIEW_TIMEOUT = 600;
-    private static final int PREPARE_RETURN_DISTANCE = 12;
     private static final Map<UUID, View> VIEWS = new HashMap<>();
     private static final Set<UUID> REVEALED = new HashSet<>();
-    private static final List<Surface> VISIBLE = new ArrayList<>();
+    private static final Set<Integer> PORTAL_IDS = new HashSet<>();
     private static PortalHandoff passage;
-    private static boolean collecting;
+    private static PendantPortalEntity approaching;
     private static int nextToken;
     static int ticks;
 
@@ -65,23 +68,34 @@ public final class PortalWindows {
                 }
             });
         });
+        ClientPlayNetworking.registerGlobalReceiver(PortalViewStream.BLOCKS, (client, handler, buf, sender) -> {
+            UUID id = buf.readUuid();
+            int token = buf.readInt();
+            List<BlockUpdateS2CPacket> updates = buf.readCollection(
+                    PacketByteBuf.getMaxValidator(ArrayList::new, PortalViewStream.MAX_BLOCK_CHANGES), BlockUpdateS2CPacket::new);
+            List<BlockBreakingProgressS2CPacket> progress = buf.readCollection(
+                    PacketByteBuf.getMaxValidator(ArrayList::new, PortalViewStream.MAX_BREAKERS), BlockBreakingProgressS2CPacket::new);
+            List<BlockUpdateS2CPacket> broken = buf.readCollection(
+                    PacketByteBuf.getMaxValidator(ArrayList::new, PortalViewStream.MAX_BREAK_EFFECTS), BlockUpdateS2CPacket::new);
+            client.execute(() -> {
+                View view = VIEWS.get(id);
+                if (client.getNetworkHandler() == handler && view != null && view.active(client, token)) {
+                    view.updateBlocks(updates, progress, broken);
+                }
+            });
+        });
         ClientPlayNetworking.registerGlobalReceiver(PortalEntityStream.ENTITIES, (client, handler, buf, sender) -> {
             UUID id = buf.readUuid();
             int token = buf.readInt();
             byte[] bytes = buf.readByteArray(PortalEntityStream.MAX_BYTES);
             client.execute(() -> {
                 View view = VIEWS.get(id);
-                if (client.getNetworkHandler() == handler && view != null && view.watching && view.token == token
-                        && !view.failed && view.world == client.world && view.portal != null && view.portal.closingAge() < 0) {
-                    view.entities.receive(client, bytes);
+                if (client.getNetworkHandler() == handler && view != null && view.active(client, token)) {
+                    view.entities.receive(client, view.region, bytes);
                 }
             });
         });
-        WorldRenderEvents.BEFORE_ENTITIES.register(context -> {
-            VISIBLE.clear();
-            collecting = PortalScene.available();
-        });
-        WorldRenderEvents.AFTER_ENTITIES.register(PortalWindows::render);
+        WorldRenderEvents.BEFORE_ENTITIES.register(PortalWindows::render);
         WorldRenderEvents.LAST.register(context -> {
             if (passage != null && !passage.draw(context)) {
                 endPassage();
@@ -90,6 +104,7 @@ public final class PortalWindows {
         ClientTickEvents.END_CLIENT_TICK.register(PortalWindows::tick);
         ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> {
             if (entity instanceof PendantPortalEntity portal) {
+                PORTAL_IDS.add(portal.getId());
                 View view = VIEWS.get(portal.getUuid());
                 if (view != null && view.world == world) {
                     view.portal = portal;
@@ -99,8 +114,10 @@ public final class PortalWindows {
         });
         ClientEntityEvents.ENTITY_UNLOAD.register((entity, world) -> {
             if (entity instanceof PendantPortalEntity portal) {
+                PORTAL_IDS.remove(portal.getId());
                 if (portal.closingAge() >= 0) {
                     REVEALED.remove(portal.getUuid());
+                    REVEALED.remove(portal.partner());
                     View reverse = VIEWS.get(portal.partner());
                     if (reverse != null && reverse.portal == null) {
                         VIEWS.remove(reverse.id);
@@ -109,8 +126,7 @@ public final class PortalWindows {
                 }
                 View removed = VIEWS.get(entity.getUuid());
                 if (removed != null && removed.portal == entity) {
-                    if (portal.closingAge() < 0 && removed.ready()) {
-                        removed.suspend();
+                    if (portal.closingAge() < 0 && (removed.displayable() || reserved(removed))) {
                         removed.portal = null;
                         removed.lastSeen = ticks;
                     } else {
@@ -124,90 +140,156 @@ public final class PortalWindows {
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> clear(false));
     }
 
-    public static boolean needsMask(PendantPortalEntity portal) {
+    static boolean needsMask(PendantPortalEntity portal) {
         return portal.partner() != null && !portal.revealed() && !REVEALED.contains(portal.getUuid());
     }
 
-    public static boolean submit(PendantPortalEntity portal, Matrix4f pose, float size) {
-        if (!collecting || portal.partner() == null) {
-            return false;
-        }
-        var player = MinecraftClient.getInstance().player;
-        if (player == null) {
-            return false;
-        }
-        VISIBLE.add(new Surface(portal, new Matrix4f(pose), size, player.squaredDistanceTo(portal)));
-        return true;
+    public static boolean needsFallback(PendantPortalEntity portal) {
+        return portal.partner() != null && (!PortalScene.available() || !PORTAL_IDS.contains(portal.getId()));
     }
 
     private static void render(WorldRenderContext context) {
-        collecting = false;
-        if (VISIBLE.isEmpty()) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (!PortalScene.available() || client.player == null) {
             return;
         }
-        VISIBLE.sort(Comparator.comparingDouble(Surface::distance));
-        try (PortalRenderState state = new PortalRenderState()) {
-            if (ClientPlayNetworking.canSend(PortalViewStream.WATCH)) {
-                select();
+        for (View view : VIEWS.values()) {
+            if (reserved(view) && view.world == context.world()) {
+                view.prepare();
             }
-            for (Surface surface : VISIBLE) {
+        }
+        if (PORTAL_IDS.isEmpty()) {
+            return;
+        }
+        Vec3d eye = context.camera().getPos();
+        var frustum = context.frustum();
+        List<Surface> visible = new ArrayList<>();
+        for (int id : PORTAL_IDS) {
+            if (!(context.world().getEntityById(id) instanceof PendantPortalEntity portal)
+                    || portal.isRemoved() || portal.partner() == null) {
+                continue;
+            }
+            if (frustum != null && !client.getEntityRenderDispatcher().shouldRender(portal, frustum, eye.x, eye.y, eye.z)) {
+                continue;
+            }
+            BlockPos pos = portal.getBlockPos();
+            if (!context.world().isOutOfHeightLimit(pos) && !context.worldRenderer().isRenderingReady(pos)) {
+                continue;
+            }
+            PortalPose animation = PortalPose.of(portal, context.tickDelta());
+            if (animation != null) {
+                visible.add(new Surface(portal, animation.surfaceMatrix(context.matrixStack(), eye, context.tickDelta()),
+                        animation.surfaceSize(), client.player.squaredDistanceTo(portal)));
+            }
+        }
+        if (visible.isEmpty()) {
+            return;
+        }
+        visible.sort(Comparator.comparingDouble(Surface::distance));
+        try (PortalRenderState state = new PortalRenderState()) {
+            if (approaching == null && passage == null && ClientPlayNetworking.canSend(PortalViewStream.WATCH)) {
+                select(visible);
+            }
+            for (Surface surface : visible) {
                 View view = VIEWS.get(surface.portal().getUuid());
                 if (view != null && view.portal == null && view.world == surface.portal().getWorld()) {
                     view.portal = surface.portal();
                     view.lastSeen = ticks;
                 }
-                if (view != null && view.portal == surface.portal()) {
-                    view.prepare();
-                } else {
+                if (view != null && view.portal != surface.portal()) {
                     view = null;
+                } else if (view != null && !reserved(view)) {
+                    view.prepare();
                 }
                 if (surface.size() > 0) {
-                    PortalScene.draw(context, surface, view, ticks, state);
+                    PortalScene.draw(context, surface, view, state);
                 }
             }
-        } finally {
-            VISIBLE.clear();
         }
     }
 
-    private static void select() {
-        var selected = VISIBLE.stream().filter(s -> s.portal().closingAge() < 0
+    private static void select(List<Surface> visible) {
+        var selected = visible.stream().filter(s -> s.portal().closingAge() < 0
                         && s.distance() <= MathHelper.square(PortalViewStream.VIEW_DISTANCE))
                 .limit(PortalViewStream.MAX_VIEWS).map(Surface::portal).toList();
+        List<UUID> ids = selected.stream().map(PendantPortalEntity::getUuid).toList();
         for (PendantPortalEntity portal : selected) {
-            View view = VIEWS.get(portal.getUuid());
-            if (view == null) {
-                if (VIEWS.size() >= PortalViewStream.MAX_VIEWS) {
-                    View oldest = VIEWS.values().stream().filter(v -> (v.portal == null || v.portal.closingAge() < 0)
-                                    && selected.stream().noneMatch(p -> p.getUuid().equals(v.id)))
-                            .min(Comparator.comparingInt(v -> v.portal == null ? Integer.MIN_VALUE : v.lastSeen)).orElse(null);
-                    if (oldest == null) {
-                        continue;
-                    }
-                    VIEWS.remove(oldest.id);
-                    oldest.retire();
+            View view = track(portal.getUuid(), portal.partner(), (ClientWorld) portal.getWorld(), ids);
+            if (view != null) {
+                view.portal = portal;
+            }
+        }
+    }
+
+    private static View track(UUID id, UUID partner, ClientWorld world, List<UUID> selected) {
+        View view = VIEWS.get(id);
+        if (view == null) {
+            if (VIEWS.size() >= PortalViewStream.MAX_VIEWS) {
+                View oldest = VIEWS.values().stream().filter(v -> !selected.contains(v.id))
+                        .min(Comparator.comparingInt(v -> v.portal == null ? Integer.MIN_VALUE : v.lastSeen)).orElse(null);
+                if (oldest == null) {
+                    return null;
                 }
-                view = new View(portal.getUuid(), (ClientWorld) portal.getWorld());
-                VIEWS.put(portal.getUuid(), view);
+                VIEWS.remove(oldest.id);
+                oldest.retire();
             }
-            if (view.world != portal.getWorld()) {
-                continue;
+            view = new View(id, partner, world);
+            for (int entityId : PORTAL_IDS) {
+                if (world.getEntityById(entityId) instanceof PendantPortalEntity portal && id.equals(portal.getUuid())) {
+                    view.portal = portal;
+                    break;
+                }
             }
-            view.portal = portal;
-            if (!view.watching && !view.failed) {
-                view.watch(true);
-            }
-            view.lastSeen = ticks;
+            VIEWS.put(id, view);
         }
-        if (VIEWS.size() < PortalViewStream.MAX_VIEWS && !selected.isEmpty()) {
-            View view = VIEWS.get(selected.get(0).getUuid());
-            if (view != null && view.portal == selected.get(0) && view.home != null && view.portal.partner() != null && !view.failed
-                    && MinecraftClient.getInstance().player.squaredDistanceTo(view.portal) <= MathHelper.square(PREPARE_RETURN_DISTANCE)) {
-                View reverse = new View(view.portal.partner(), view.world);
-                reverse.region = new PortalRegion(view.world, view.home, view.portal.getPos(), view.portal.facing());
-                VIEWS.putIfAbsent(reverse.id, reverse);
+        if (view.world != world || !view.partner.equals(partner)) {
+            return null;
+        }
+        if (!view.watching && !view.failed) {
+            view.watch(true);
+        }
+        view.lastSeen = ticks;
+        return view;
+    }
+
+    private static PendantPortalEntity preparePair(MinecraftClient client) {
+        if (PORTAL_IDS.isEmpty() || client.player == null || client.world == null || client.getNetworkHandler() == null || !PortalScene.available()
+                || !ClientPlayNetworking.canSend(PortalViewStream.WATCH)) {
+            return null;
+        }
+        PendantPortalEntity nearest = null;
+        double range = MathHelper.square(PortalViewStream.PREPARE_RETURN_DISTANCE);
+        for (int id : PORTAL_IDS) {
+            if (client.world.getEntityById(id) instanceof PendantPortalEntity portal && !portal.isRemoved()
+                    && portal.closingAge() < 0 && portal.partner() != null) {
+                double distance = client.player.squaredDistanceTo(portal);
+                if (distance <= range) {
+                    nearest = portal;
+                    range = distance;
+                }
             }
         }
+        if (nearest != null) {
+            UUID id = nearest.getUuid();
+            UUID partner = nearest.partner();
+            List<UUID> pair = List.of(id, partner);
+            View view = track(id, partner, client.world, pair);
+            View reverse = track(partner, id, client.world, pair);
+            if (view != null) {
+                view.portal = nearest;
+                if (reverse != null && !reverse.failed && reverse.region == null && view.home != null) {
+                    reverse.region = new PortalRegion(client.world, view.home, nearest.getPos(), nearest.facing());
+                }
+            }
+        }
+        return nearest;
+    }
+
+    private static boolean reserved(View view) {
+        if (passage != null) {
+            return passage.view == view || passage.reverse == view;
+        }
+        return approaching != null && (view.id.equals(approaching.getUuid()) || view.id.equals(approaching.partner()));
     }
 
     private static void tick(MinecraftClient client) {
@@ -219,41 +301,40 @@ public final class PortalWindows {
         if (passage != null && !passage.valid(client)) {
             endPassage();
         }
+        approaching = passage == null ? preparePair(client) : null;
         VIEWS.values().removeIf(view -> {
             if (view.world != client.world || client.player == null || (view.failed && ticks - view.failedAt >= 120)) {
                 view.retire();
                 return true;
             }
-            view.entities.tick();
+            if (view.watching || passage != null && passage.view == view) {
+                view.entities.tick();
+                view.breaking.values().removeIf(info -> ticks - info.getLastUpdateTick() > 400);
+            }
+            if (reserved(view) && !view.failed && (view.portal == null || view.portal.closingAge() < 0)) {
+                view.lastSeen = ticks;
+                view.keepWatching();
+                view.capture(client);
+                view.prepare();
+                return false;
+            }
             if (view.portal == null) {
                 if (ticks - view.lastSeen > DETACHED_VIEW_TIMEOUT || view.failed) {
                     view.retire();
                     return true;
                 }
-                view.capture(client);
+                view.suspend();
                 return false;
             }
-            double distance = client.player.squaredDistanceTo(view.portal);
-            boolean distant = distance > MathHelper.square(PortalViewStream.VIEW_DISTANCE);
-            if (view.portal.isRemoved() || (!view.ready() && (distant || ticks - view.lastSeen > UNFINISHED_VIEW_TIMEOUT))) {
+            boolean distant = client.player.squaredDistanceTo(view.portal) > MathHelper.square(PortalViewStream.VIEW_DISTANCE);
+            if (view.portal.isRemoved() || (!view.displayable() && (distant || ticks - view.lastSeen > UNFINISHED_VIEW_TIMEOUT))) {
                 view.retire();
                 return true;
             }
             if (distant) {
                 view.suspend();
-                return false;
-            }
-            if (distance <= MathHelper.square(PREPARE_RETURN_DISTANCE) && view.portal.closingAge() < 0) {
-                View reverse = VIEWS.get(view.portal.partner());
-                if (reverse != null && reverse.portal == null) {
-                    reverse.lastSeen = ticks;
-                }
-                if (!view.ready()) {
-                    view.prepare();
-                }
-            }
-            if (!view.failed && view.portal.closingAge() < 0 && (!view.watching || ticks - view.lastRequest >= 20)) {
-                view.watch(true);
+            } else if (!view.failed && view.portal.closingAge() < 0) {
+                view.keepWatching();
             }
             return false;
         });
@@ -275,11 +356,23 @@ public final class PortalWindows {
         }
     }
 
-    static void arrive(UUID source) {
-        endPassage();
+    static View reverse(View view) {
+        View reverse = VIEWS.get(view.partner);
+        return reverse != null && reverse.world == view.world && reverse.partner.equals(view.id) ? reverse : null;
+    }
+
+    static void arrive(UUID source, UUID destination) {
         View view = VIEWS.get(source);
-        if (view != null && view.exposed()) {
+        if (passage != null && passage.view == view && !passage.confirmed) {
+            passage = null;
+        } else {
+            endPassage();
+        }
+        if (view != null && view.partner.equals(destination) && view.displayable()) {
+            track(destination, source, view.world, List.of(source, destination));
             passage = new PortalHandoff(view, true, false);
+        } else {
+            PortalScene.releasePassage();
         }
     }
 
@@ -287,6 +380,7 @@ public final class PortalWindows {
         if (passage != null) {
             View view = passage.view;
             passage = null;
+            PortalScene.releasePassage();
             if (VIEWS.get(view.id) != view) {
                 view.close(false);
             }
@@ -294,12 +388,12 @@ public final class PortalWindows {
     }
 
     static void clear(boolean unsubscribe) {
-        collecting = false;
-        VISIBLE.clear();
         endPassage();
         VIEWS.values().forEach(view -> view.close(unsubscribe));
         VIEWS.clear();
+        approaching = null;
         if (!unsubscribe) {
+            PORTAL_IDS.clear();
             PortalMovement.expire(null);
             REVEALED.clear();
         }
@@ -308,6 +402,7 @@ public final class PortalWindows {
 
     static final class View {
         private final UUID id;
+        private final UUID partner;
         private final ClientWorld world;
         PendantPortalEntity portal;
         private int token;
@@ -320,6 +415,7 @@ public final class PortalWindows {
         final PortalTerrain terrain = new PortalTerrain();
         final PortalEntities entities = new PortalEntities();
         final PortalObjects objects = new PortalObjects();
+        final Map<Integer, BlockBreakingInfo> breaking = new HashMap<>();
         PortalRegion region;
         private int lastRequest;
         private int lastSeen = ticks;
@@ -327,8 +423,9 @@ public final class PortalWindows {
         private int failedAt;
         private boolean failed;
 
-        View(UUID id, ClientWorld world) {
+        View(UUID id, UUID partner, ClientWorld world) {
             this.id = id;
+            this.partner = partner;
             this.world = world;
         }
 
@@ -339,6 +436,8 @@ public final class PortalWindows {
             if (!this.watching && watching) {
                 token = ++nextToken;
                 streamed.clear();
+                entities.clear();
+                breaking.clear();
                 acknowledged = false;
             }
             this.watching = watching;
@@ -350,6 +449,12 @@ public final class PortalWindows {
             lastRequest = ticks;
         }
 
+        private void keepWatching() {
+            if (!watching || ticks - lastRequest >= (streamed.isEmpty() ? 5 : 20)) {
+                watch(true);
+            }
+        }
+
         private void suspend() {
             if (watching) {
                 watch(false);
@@ -358,14 +463,14 @@ public final class PortalWindows {
         }
 
         private void capture(MinecraftClient client) {
-            if (region == null || ready()) {
+            if (region == null || received.cardinality() == PortalViewStream.COLUMN_COUNT) {
                 return;
             }
             try {
-                if (client.player.squaredDistanceTo(region.center) <= 16 * 16) {
-                    int budget = 4;
+                if (client.player.squaredDistanceTo(region.center) <= MathHelper.square(PortalViewStream.PREPARE_RETURN_DISTANCE)) {
+                    int budget = received.isEmpty() ? 9 : 5;
                     for (int i = 0; i < PortalViewStream.COLUMN_COUNT && budget > 0; i++) {
-                        int index = cursor;
+                        int index = PortalViewStream.columnAt(cursor);
                         cursor = (cursor + 1) % PortalViewStream.COLUMN_COUNT;
                         if (received.get(index)) {
                             continue;
@@ -378,13 +483,43 @@ public final class PortalWindows {
                         }
                     }
                 }
-                if (terrain.failed()) {
-                    close(false);
-                } else {
-                    terrain.advance(region);
-                }
             } catch (RuntimeException error) {
                 fail(error);
+            }
+        }
+
+        private boolean active(MinecraftClient client, int token) {
+            return watching && this.token == token && !failed && world == client.world && region != null
+                    && (portal == null || !portal.isRemoved() && portal.closingAge() < 0);
+        }
+
+        private void updateBlocks(List<BlockUpdateS2CPacket> updates, List<BlockBreakingProgressS2CPacket> progress,
+                                  List<BlockUpdateS2CPacket> broken) {
+            if (entities.world != null && displayable()) {
+                broken.forEach(event -> entities.world.addBlockBreakParticles(event.getPos(), event.getState()));
+            }
+            BitSet copied = new BitSet();
+            for (BlockUpdateS2CPacket update : updates) {
+                BlockPos pos = update.getPos();
+                if (region.updateBlock(pos, update.getState(), copied)) {
+                    terrain.blockChanged(region, pos);
+                }
+            }
+            for (BlockBreakingProgressS2CPacket packet : progress) {
+                int id = packet.getEntityId();
+                int stage = packet.getProgress();
+                if (stage < 0 || stage > 9) {
+                    breaking.remove(id);
+                } else {
+                    BlockBreakingInfo info = new BlockBreakingInfo(id, packet.getPos());
+                    info.setStage(stage);
+                    info.setLastUpdateTick(ticks);
+                    breaking.put(id, info);
+                }
+            }
+            breaking.values().removeIf(info -> region.getBlockState(info.getPos()).isAir());
+            if (!copied.isEmpty()) {
+                prepare();
             }
         }
 
@@ -395,7 +530,7 @@ public final class PortalWindows {
         }
 
         private void receive(MinecraftClient client, BlockPos exit, Vec3d tip, float yaw, int index, byte[] bytes) {
-            if (failed || portal == null || portal.isRemoved() || portal.closingAge() >= 0) {
+            if (failed || portal != null && (portal.isRemoved() || portal.closingAge() >= 0)) {
                 return;
             }
             try {
@@ -411,7 +546,7 @@ public final class PortalWindows {
         }
 
         private void prepare() {
-            if (failed || portal.closingAge() >= 0 || region == null) {
+            if (failed || region == null || portal != null && portal.closingAge() >= 0) {
                 return;
             }
             if (terrain.failed()) {
@@ -425,14 +560,18 @@ public final class PortalWindows {
             return received.cardinality() == PortalViewStream.COLUMN_COUNT && terrain.ready();
         }
 
+        boolean displayable() {
+            return ready() || terrain.nearReady() && (REVEALED.contains(id) || portal != null && portal.revealed());
+        }
+
         boolean exposed() {
             return portal != null && portal.partner() != null && !needsMask(portal)
                     && (firstFrame < 0 || ticks - firstFrame >= MELT_TICKS)
-                    && portal.closingAge() < 0 && ready();
+                    && portal.closingAge() < 0 && displayable();
         }
 
         private void acknowledgeReveal() {
-            if (acknowledged || !watching || portal.revealed() || !REVEALED.contains(id)
+            if (acknowledged || !watching || portal == null || portal.revealed() || !REVEALED.contains(id)
                     || streamed.cardinality() != PortalViewStream.COLUMN_COUNT
                     || !ClientPlayNetworking.canSend(PortalViewStream.REVEAL)) {
                 return;
@@ -487,6 +626,8 @@ public final class PortalWindows {
             failed = true;
             failedAt = ticks;
             terrain.close();
+            entities.clear();
+            breaking.clear();
             region = null;
         }
     }

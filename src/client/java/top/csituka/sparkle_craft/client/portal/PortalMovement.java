@@ -44,6 +44,14 @@ public final class PortalMovement {
         }
 
         PortalPassage passage = message.passage;
+        if (packet.getFlags().equals(PositionFlag.VALUES)) {
+            continueMovement(player, passage);
+        }
+        MinecraftClient.getInstance().worldRenderer.scheduleTerrainUpdate();
+        PortalWindows.arrive(passage.source(), passage.destination());
+    }
+
+    private static void continueMovement(ClientPlayerEntity player, PortalPassage passage) {
         float turn = passage.turn();
         Vec3d current = player.getPos();
         Vec3d target = passage.target();
@@ -74,13 +82,13 @@ public final class PortalMovement {
         player.prevHeadYaw += turn;
         player.renderYaw += turn;
         player.lastRenderYaw += turn;
-        MinecraftClient.getInstance().worldRenderer.scheduleTerrainUpdate();
-        PortalWindows.arrive(passage.source());
     }
 
     private static boolean matches(PlayerPositionLookS2CPacket packet, PortalPassage passage) {
-        return packet.getFlags().equals(PositionFlag.VALUES) && packet.getYaw() == passage.turn() && packet.getPitch() == 0
-                && packet.getX() == passage.offset().x && packet.getY() == passage.offset().y && packet.getZ() == passage.offset().z;
+        boolean relative = packet.getFlags().equals(PositionFlag.VALUES);
+        Vec3d position = relative ? passage.offset() : passage.target();
+        return (relative || packet.getFlags().equals(PositionFlag.ROT)) && packet.getYaw() == passage.turn() && packet.getPitch() == 0
+                && packet.getX() == position.x && packet.getY() == position.y && packet.getZ() == position.z;
     }
 
     private static boolean canContinue(ClientPlayerEntity player, Vec3d target, Vec3d movement) {

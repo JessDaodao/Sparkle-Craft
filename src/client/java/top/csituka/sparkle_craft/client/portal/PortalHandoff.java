@@ -17,6 +17,7 @@ final class PortalHandoff {
     private static final int MAX_WAIT_TICKS = 40;
     private static final int BLEND_TICKS = 4;
     final PortalWindows.View view;
+    final PortalWindows.View reverse;
     final boolean confirmed;
     final Vec3d center;
     final float turn;
@@ -27,6 +28,7 @@ final class PortalHandoff {
 
     PortalHandoff(PortalWindows.View view, boolean confirmed, boolean fromNegative) {
         this.view = view;
+        reverse = PortalWindows.reverse(view);
         this.confirmed = confirmed;
         this.fromNegative = fromNegative;
         center = confirmed ? view.region.center : view.portal.getPos().add(0, PendantPortalEntity.HEIGHT * 2 / 3, 0);
@@ -54,7 +56,8 @@ final class PortalHandoff {
     }
 
     boolean valid(MinecraftClient client) {
-        if (client.player != player || !eligible(client) || !view.ready() || view.region.world != client.world) {
+        if (client.player != player || !eligible(client) || !view.displayable() || view.region.world != client.world
+                || (reverse != null && reverse.portal != null && reverse.portal.closingAge() >= 0)) {
             return false;
         }
         int elapsed = PortalWindows.ticks - start;
@@ -102,7 +105,9 @@ final class PortalHandoff {
     private boolean terrainReady(MinecraftClient client, Vec3d eye, float yaw) {
         Vec3d forward = Vec3d.fromPolar(0, yaw);
         Vec3d ahead = eye.add(forward.multiply(12));
-        return columnReady(client, player.getPos().add(0, -0.01, 0)) && columnReady(client, ahead)
+        return reverse != null && reverse.portal != null && !reverse.portal.isRemoved() && reverse.portal.partner() != null
+                && client.worldRenderer.isRenderingReady(reverse.portal.getBlockPos())
+                && columnReady(client, player.getPos().add(0, -0.01, 0)) && columnReady(client, ahead)
                 && columnReady(client, ahead.add(-forward.z * 6, 0, forward.x * 6))
                 && columnReady(client, ahead.add(forward.z * 6, 0, -forward.x * 6));
     }

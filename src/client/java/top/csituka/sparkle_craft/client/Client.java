@@ -11,8 +11,10 @@ import top.csituka.sparkle_craft.block.ModBlocks;
 import top.csituka.sparkle_craft.block.entity.ModBlockEntities;
 import top.csituka.sparkle_craft.client.portal.PortalWindows;
 import top.csituka.sparkle_craft.client.render.FlyBeaconBarrierRenderer;
+import top.csituka.sparkle_craft.client.render.FlyBeaconBlockEntityRenderer;
 import top.csituka.sparkle_craft.client.render.ManaPipeBlockEntityRenderer;
 import top.csituka.sparkle_craft.client.render.ManaTankBlockEntityRenderer;
+import top.csituka.sparkle_craft.client.render.PendantBackground;
 import top.csituka.sparkle_craft.client.render.PendantPortalRenderer;
 import top.csituka.sparkle_craft.client.render.TrianglePendantRenderer;
 import top.csituka.sparkle_craft.client.screen.CrystalManaExtractorScreen;
@@ -29,6 +31,7 @@ public class Client implements ClientModInitializer {
     public void onInitializeClient() {
         ModItems.TRIANGLE_PENDANT.setRenderProviderFactory(TrianglePendantRenderer::new);
         EntityRendererRegistry.register(PendantTravel.PORTAL, PendantPortalRenderer::new);
+        PendantBackground.register();
         PortalWindows.register();
         ClientPlayNetworking.registerGlobalReceiver(PendantTravel.OPEN, (client, handler, buf, sender) -> {
             int token = buf.readInt();
@@ -61,6 +64,8 @@ public class Client implements ClientModInitializer {
                 ManaTankBlockEntityRenderer::new);
         BlockEntityRendererFactories.register(ModBlockEntities.LARGE_MANA_TANK,
                 ManaTankBlockEntityRenderer::new);
+        BlockEntityRendererFactories.register(ModBlockEntities.FLY_BEACON,
+                FlyBeaconBlockEntityRenderer::new);
         FlyBeaconBarrierRenderer.register();
     }
 }

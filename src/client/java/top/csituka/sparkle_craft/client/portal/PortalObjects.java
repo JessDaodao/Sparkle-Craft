@@ -6,24 +6,34 @@ import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gl.Framebuffer;
+import net.minecraft.client.particle.ParticleTextureSheet;
 import net.minecraft.client.render.BufferBuilder;
 import net.minecraft.client.render.BufferRenderer;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.render.DiffuseLighting;
+import net.minecraft.client.render.GameRenderer;
+import net.minecraft.client.render.LightmapTextureManager;
 import net.minecraft.client.render.OverlayTexture;
+import net.minecraft.client.render.OverlayVertexConsumer;
 import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.VertexConsumers;
 import net.minecraft.client.render.WorldRenderer;
+import net.minecraft.client.render.entity.EntityRenderer;
+import net.minecraft.client.render.model.ModelLoader;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.entity.Entity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.RotationAxis;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.LightType;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import top.csituka.sparkle_craft.client.mixin.PortalEntityLightInvoker;
+import top.csituka.sparkle_craft.client.render.PendantPortalRenderer;
 import top.csituka.sparkle_craft.portal.PortalTransform;
 import top.csituka.sparkle_craft.sparkle_craft;
 
@@ -32,10 +42,11 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 final class PortalObjects {
     private static final Buffers BUFFERS = new Buffers();
+    private static final BufferBuilder DUST = new BufferBuilder(65536);
     private final Set<Object> unsupported = new HashSet<>();
 
     void draw(WorldRenderContext context, PortalWindows.View view, PortalCamera camera, Framebuffer target,
@@ -63,21 +74,40 @@ final class PortalObjects {
             model.loadIdentity();
             RenderSystem.applyModelViewMatrix();
             RenderSystem.setProjectionMatrix(camera.projection, VertexSorter.BY_DISTANCE);
-            RenderSystem.setInverseViewRotationMatrix(new Matrix3f(camera.view).invert());
+            RenderSystem.setInverseViewRotationMatrix(new Matrix3f(camera.rotation).transpose());
             RenderSystem.setShaderFogStart(camera.eye.length() + PortalTerrain.RANGE * 0.68f);
             RenderSystem.setShaderFogEnd(camera.eye.length() + PortalTerrain.RANGE);
             RenderSystem.setShaderFogColor(fog.x, fog.y, fog.z);
-            light(region, camera.view);
-            entities.configure(region.world, remote, null);
+            light(region, new Matrix4f(camera.rotation));
+            entities.configure(view.entities.world == null ? region.world : view.entities.world, remote, null);
             blocks.configure(region.world, remote, null);
+            if (passage != null) {
+                MatrixStack frame = pose(camera, Vec3d.ZERO);
+                frame.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-region.yaw));
+                PendantPortalRenderer.drawOpenFrame(frame, BUFFERS);
+                BUFFERS.draw(target);
+            }
+            Map<BlockPos, Integer> stages = new LinkedHashMap<>();
+            view.breaking.values().forEach(info -> stages.merge(info.getPos(), info.getStage(), Math::max));
             for (PortalRegion.Column column : region.columns) {
+                if (column == null) {
+                    continue;
+                }
                 for (BlockEntity block : column.entities().values()) {
                     Vec3d pos = Vec3d.of(block.getPos()).subtract(region.center);
                     if (visible(camera, pos, 2) && !unsupported.contains(block.getType())) {
                         var renderer = blocks.get(block);
                         if (renderer != null) {
                             try {
-                                renderer.render(block, delta, pose(camera, pos), BUFFERS,
+                                MatrixStack matrices = pose(camera, pos);
+                                Integer stage = stages.get(block.getPos());
+                                VertexConsumerProvider provider = BUFFERS;
+                                if (stage != null) {
+                                    var overlay = overlay(matrices, stage);
+                                    provider = layer -> layer.hasCrumbling()
+                                            ? VertexConsumers.union(overlay, BUFFERS.getBuffer(layer)) : BUFFERS.getBuffer(layer);
+                                }
+                                renderer.render(block, delta, matrices, provider,
                                         WorldRenderer.getLightmapCoordinates(region, block.getPos()), OverlayTexture.DEFAULT_UV);
                                 BUFFERS.draw(target);
                             } catch (RuntimeException e) {
@@ -87,7 +117,7 @@ final class PortalObjects {
                     }
                 }
             }
-            Consumer<Entity> drawActor = entity -> {
+            BiConsumer<Entity, Entity> drawActor = (entity, preview) -> {
                 boolean local = entity == client.player && passage != null;
                 Vec3d pos = local ? PortalTransform.rotate(entity.getLerpedPos(delta).subtract(passage.center), passage.turn)
                         : entity.getLerpedPos(delta).subtract(region.center);
@@ -104,11 +134,8 @@ final class PortalObjects {
                     if (local) {
                         matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-passage.turn));
                     }
-                    Vec3d offset = renderer.getPositionOffset(entity, delta);
-                    matrices.translate(offset.x, offset.y, offset.z);
-                    BlockPos block = local ? BlockPos.ofFloored(region.center.add(pos)) : entity.getBlockPos();
-                    int light = WorldRenderer.getLightmapCoordinates(region, block);
-                    renderer.render(entity, yaw, delta, matrices, BUFFERS, light);
+                    int light = local ? playerLight(region, passage, entity, delta) : entityLight(renderer, entity, preview, delta);
+                    entities.render(entity, 0, 0, 0, yaw, delta, matrices, BUFFERS, light);
                     BUFFERS.draw(target);
                 } catch (RuntimeException e) {
                     skip(entity.getType(), e);
@@ -116,9 +143,22 @@ final class PortalObjects {
             };
             view.entities.render(drawActor);
             if (passage != null && context.camera().isThirdPerson()) {
-                drawActor.accept(client.player);
+                drawActor.accept(client.player, client.player);
+            }
+            drawBreaking(client, region, stages, camera, target);
+            if (view.entities.world != null && !view.entities.world.dust.isEmpty()) {
+                model.multiplyPositionMatrix(new Matrix4f(camera.view).translate(camera.eye));
+                RenderSystem.applyModelViewMatrix();
+                RenderSystem.setShader(GameRenderer::getParticleProgram);
+                ParticleTextureSheet.TERRAIN_SHEET.begin(DUST, client.getTextureManager());
+                view.entities.world.dust.forEach(particle -> particle.buildGeometry(DUST, remote, delta));
+                BufferRenderer.drawWithGlobalProgram(DUST.end());
+                RenderSystem.disableBlend();
             }
         } finally {
+            if (DUST.isBuilding()) {
+                DUST.end().release();
+            }
             BUFFERS.reset();
             blocks.configure(region.world, oldBlockCamera, oldHit);
             entities.configure(region.world, oldCamera, oldTarget);
@@ -133,6 +173,41 @@ final class PortalObjects {
             RenderSystem.applyModelViewMatrix();
             target.beginWrite(true);
         }
+    }
+
+    private static int entityLight(EntityRenderer<Entity> renderer, Entity entity, Entity preview, float delta) {
+        if (entity == preview) {
+            return renderer.getLight(preview, delta);
+        }
+        BlockPos pos = BlockPos.ofFloored(entity.getClientCameraPosVec(delta));
+        var light = (PortalEntityLightInvoker) renderer;
+        return LightmapTextureManager.pack(light.sparkleCraft$getBlockLight(preview, pos), light.sparkleCraft$getSkyLight(preview, pos));
+    }
+
+    private static int playerLight(PortalRegion region, PortalHandoff passage, Entity player, float delta) {
+        Vec3d eye = PortalTransform.map(player.getClientCameraPosVec(delta), passage.center, region.center, passage.turn);
+        BlockPos pos = BlockPos.ofFloored(eye);
+        int block = player.isOnFire() ? 15 : region.getLightLevel(LightType.BLOCK, pos);
+        return LightmapTextureManager.pack(block, region.getLightLevel(LightType.SKY, pos));
+    }
+
+    private static OverlayVertexConsumer overlay(MatrixStack matrices, int stage) {
+        var entry = matrices.peek();
+        RenderLayer layer = ModelLoader.BLOCK_DESTRUCTION_RENDER_LAYERS.get(stage);
+        return new OverlayVertexConsumer(BUFFERS.getBuffer(layer), entry.getPositionMatrix(), entry.getNormalMatrix(), 1);
+    }
+
+    private static void drawBreaking(MinecraftClient client, PortalRegion region, Map<BlockPos, Integer> stages,
+                                     PortalCamera camera, Framebuffer target) {
+        stages.forEach((pos, stage) -> {
+            Vec3d offset = Vec3d.of(pos).subtract(region.center);
+            if (!visible(camera, offset, 2)) {
+                return;
+            }
+            MatrixStack matrices = pose(camera, offset);
+            client.getBlockRenderManager().renderDamage(region.getBlockState(pos), pos, region, matrices, overlay(matrices, stage));
+        });
+        BUFFERS.draw(target);
     }
 
     private void skip(Object type, RuntimeException error) {
@@ -157,7 +232,7 @@ final class PortalObjects {
     private static MatrixStack pose(PortalCamera camera, Vec3d pos) {
         MatrixStack stack = new MatrixStack();
         stack.peek().getPositionMatrix().set(camera.view);
-        stack.peek().getNormalMatrix().set(camera.view);
+        stack.peek().getNormalMatrix().set(camera.rotation);
         stack.translate(pos.x, pos.y, pos.z);
         return stack;
     }
@@ -187,6 +262,9 @@ final class PortalObjects {
 
         void draw(Framebuffer target) {
             layers.forEach((layer, builder) -> {
+                if (builder.isBatchEmpty()) {
+                    return;
+                }
                 layer.startDrawing();
                 try {
                     target.beginWrite(false);
